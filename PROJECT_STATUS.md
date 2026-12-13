@@ -1,3 +1,6 @@
+## V27 preview status
+Published to main. Windows GUI, updater and multi-window behavior require local testing. Strict captures are tied to the original running process and window; recapture after game restart. Keep the dashboard clear of captured regions and click points. Old image guards without identity are skipped unless explicitly edited into across-target mode.
+
 # Project status — V26 Preview
 
 Source built from V25. Repository private: irincovictor-cmd/Roblox-tool. Single BAT and Git update logic implemented; static checks only. Initial source commit must be pushed from authenticated PC if connector cannot transfer the generated file.
