@@ -1,3 +1,10 @@
+## V27 Preview
+- Always-on-top respects the saved toggle during execution and after positioning.
+- Window discovery no longer rearranges games; optional launch arrangement defaults off and the launcher flag is corrected.
+- Floating click-marker confirmation with live coordinates and Cancel.
+- Image guards default to original process/window and fixed relative capture region; across-target matching is opt-in. Old captures must be recaptured for strict mode.
+- Windows runtime verification pending.
+
 # Changelog
 
 ## V26 Preview
