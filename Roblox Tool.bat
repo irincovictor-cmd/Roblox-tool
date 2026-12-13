@@ -65,6 +65,35 @@ public static class W {
   EnumWindows((h,x)=>{ uint p; GetWindowThreadProcessId(h,out p);
    if(Candidate(h,p)){int score=GameWindowScore(h); if(score>0) l.Add(new long[]{h.ToInt64(),p,score});} return true; },IntPtr.Zero); return l; }
 }
+public sealed class ClickMarker : System.Windows.Forms.Form {
+ readonly int number;
+ public ClickMarker(int n,int x,int y) {
+  number=n; FormBorderStyle=System.Windows.Forms.FormBorderStyle.None;
+  StartPosition=System.Windows.Forms.FormStartPosition.Manual; ShowInTaskbar=false;
+  TopMost=true; AutoScaleMode=System.Windows.Forms.AutoScaleMode.None;
+  ClientSize=new Size(44,44); Location=new Point(x-22,y-22);
+  BackColor=Color.Magenta; TransparencyKey=Color.Magenta;
+  Opacity=0.85; DoubleBuffered=true;
+ }
+ protected override bool ShowWithoutActivation { get { return true; } }
+ protected override System.Windows.Forms.CreateParams CreateParams {
+  get { var p=base.CreateParams; p.ExStyle |= 0x00000020 | 0x00080000 | 0x08000000 | 0x00000080; return p; }
+ }
+ protected override void WndProc(ref System.Windows.Forms.Message m) {
+  if(m.Msg==0x84){m.Result=new IntPtr(-1);return;}
+  if(m.Msg==0x21){m.Result=new IntPtr(3);return;}
+  base.WndProc(ref m);
+ }
+ protected override void OnPaint(System.Windows.Forms.PaintEventArgs e) {
+  base.OnPaint(e); var g=e.Graphics; g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+  using(var p=new Pen(Color.Red,3)) g.DrawEllipse(p,3,3,37,37);
+  using(var p=new Pen(Color.White,1)) {g.DrawLine(p,19,22,25,22);g.DrawLine(p,22,19,22,25);}
+  using(var font=new Font("Segoe UI",10,FontStyle.Bold,GraphicsUnit.Pixel))
+  using(var sf=new StringFormat(){Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}) {
+   g.FillRectangle(Brushes.DarkRed,10,4,24,13);g.DrawString(number.ToString(),font,Brushes.White,new RectangleF(10,4,24,13),sf);
+  }
+ }
+}
 public static class Img {
  static Bitmap Grab(int x,int y,int w,int h){ var b=new Bitmap(w,h,PixelFormat.Format24bppRgb); using(var g=Graphics.FromImage(b)) g.CopyFromScreen(x,y,0,0,new Size(w,h)); return b; }
  public static void Save(string p,int x,int y,int w,int h){ using(var b=Grab(x,y,w,h)) b.Save(p,ImageFormat.Png); }
@@ -141,7 +170,7 @@ function Arrange { $a=@(Players); $n=$a.Count; if(!$n){ return }
     [void][W]::MoveWindow($h,($z[0]-$l),($z[1]-$t),($z[2]+$l+$rr),($z[3]+$t+$b),$true) } }
 
 $f=New-Object Windows.Forms.Form
-$f.Text='Roblox Control Panel | V28 Preview'; $f.ClientSize='560,635'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
+$f.Text='Roblox Control Panel | V29 Preview'; $f.ClientSize='560,635'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
 $f.Font=New-Object Drawing.Font('Segoe UI',10); $f.FormBorderStyle='FixedSingle'; $f.MaximizeBox=$false; $f.TopMost=$true
 function Add($type,$parent,$text,$x,$y,$w,$h) { $c=New-Object "Windows.Forms.$type"; $c.Text=$text; $c.SetBounds($x,$y,$w,$h); $parent.Controls.Add($c); $c }
 function Btn($p,$t,$x,$y,$w,$act) { $b=Add Button $p $t $x $y $w 34; $b.FlatStyle='Flat'; $b.BackColor='#3a3d4d'; $b.Add_Click($act); $b }
@@ -378,6 +407,22 @@ $stepList.Add_DoubleClick({if($editStep.Enabled){$editStep.PerformClick()}})
 
 # ---- Standalone auto clicker
 $script:clickPoints=New-Object Collections.ArrayList
+$script:clickMarkers=New-Object Collections.ArrayList
+$script:runningClicker=$false
+function ClearClickMarkers {
+    foreach($marker in $script:clickMarkers){$marker.Dispose()}
+    $script:clickMarkers.Clear()
+}
+function SyncClickMarkers {
+    $show=$f.Visible -and !$script:editorOpen -and (($script:on -and $script:runningClicker) -or (!$script:on -and $tabs.SelectedTab -eq $pc))
+    foreach($marker in $script:clickMarkers){if($show){if(!$marker.Visible){$marker.Show()}}else{$marker.Hide()}}
+}
+function RebuildClickMarkers {
+    ClearClickMarkers
+    $i=0
+    foreach($pt in $script:clickPoints){$i++;if($pt.Screen){[void]$script:clickMarkers.Add([ClickMarker]::new($i,[int]$pt.X,[int]$pt.Y))}}
+    SyncClickMarkers
+}
 $clickConfig=Join-Path $data 'clicker-v28.json'
 Add Label $pc 'AUTO CLICKER - saved points' 10 12 520 26|Out-Null
 Add Label $pc 'Click duration (ms)' 10 48 220 24|Out-Null;$clickHold=Num $pc 240 44 1 60000 10
@@ -385,7 +430,7 @@ Add Label $pc 'Wait after click (ms)' 10 82 220 24|Out-Null;$clickGap=Num $pc 24
 Add Label $pc 'Delay after pass (ms)' 10 116 220 24|Out-Null;$clickDelay=Num $pc 240 112 0 86400000 500
 $clickList=Add ListBox $pc '' 10 150 520 210
 function SaveClicker {try{[IO.File]::WriteAllText($clickConfig,([pscustomobject]@{Points=@($script:clickPoints.ToArray());Delay=[int]$clickDelay.Value;Hold=[int]$clickHold.Value;Gap=[int]$clickGap.Value;TopMost=$pin.Checked}|ConvertTo-Json -Depth 5))}catch{SetMacroStatus $_.Exception.Message}}
-function RefreshClicker {$clickList.Items.Clear();$i=0;foreach($pt in $script:clickPoints){$i++;$label=if($pt.Screen){"X: $($pt.X), Y: $($pt.Y)"}else{'Old point - move once to save screen position'};[void]$clickList.Items.Add("$i. $label")}}
+function RefreshClicker {$clickList.Items.Clear();$i=0;foreach($pt in $script:clickPoints){$i++;$label=if($pt.Screen){"X: $($pt.X), Y: $($pt.Y)"}else{'Old point - move once to save screen position'};[void]$clickList.Items.Add("$i. $label")};RebuildClickMarkers}
 function DragClickPoint($initial=$null) {
     $wasEditor=$script:editorOpen;$script:editorOpen=$true;$f.Hide();$o=$null;$confirm=$null;$positionTimer=$null
     try{$r=[Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
@@ -409,7 +454,7 @@ function DragClickPoint($initial=$null) {
         $o.Add_Shown({$confirm.Show($o);$positionTimer.Start();$confirm.Activate()})
         [void]$o.ShowDialog();if($positionTimer){$positionTimer.Stop()};if($confirm){$confirm.Dispose();$confirm=$null};if(!$drag.Result){return};$x=$o.Left+22;$y=$o.Top+22;$o.Dispose();$o=$null;Start-Sleep -Milliseconds 150
         [pscustomobject]@{X=[int]$x;Y=[int]$y;Screen=$true}
-    }catch{SetMacroStatus $_.Exception.Message}finally{if($positionTimer){$positionTimer.Stop();$positionTimer.Dispose()};if($confirm){$confirm.Dispose()};if($o){$o.Dispose()};$f.Show();$f.TopMost=$pin.Checked;$f.Activate();$script:editorOpen=$wasEditor}
+    }catch{SetMacroStatus $_.Exception.Message}finally{if($positionTimer){$positionTimer.Stop();$positionTimer.Dispose()};if($confirm){$confirm.Dispose()};if($o){$o.Dispose()};$f.Show();$f.TopMost=$pin.Checked;$f.Activate();$script:editorOpen=$wasEditor;SyncClickMarkers}
 }
 $addClick=Btn $pc '+ Add point' 10 370 165 {$q=DragClickPoint;if($q){[void]$script:clickPoints.Add($q);RefreshClicker;SaveClicker}}
 $moveClick=Btn $pc 'Move point' 180 370 165 {$i=$clickList.SelectedIndex;if($i -ge 0){$q=DragClickPoint $script:clickPoints[$i];if($q){$script:clickPoints[$i]=$q;RefreshClicker;SaveClicker}}}
@@ -422,6 +467,8 @@ try{
     $source=$clickConfig;if(!(Test-Path $source)){$source=Join-Path $data 'clicker-v25.json'}
     if(Test-Path $source){$db=Get-Content -LiteralPath $source -Raw|ConvertFrom-Json;foreach($pt in @($db.Points)){if($pt){[void]$script:clickPoints.Add($pt)}};$clickDelay.Value=$db.Delay;if($db.PSObject.Properties['Hold']){$clickHold.Value=$db.Hold};if($db.PSObject.Properties['Gap']){$clickGap.Value=$db.Gap};if($db.PSObject.Properties['TopMost']){$pin.Checked=[bool]$db.TopMost}}
 }catch{SetMacroStatus 'Could not load clicker settings.'}
+$tabs.Add_SelectedIndexChanged({SyncClickMarkers})
+$f.Add_VisibleChanged({SyncClickMarkers})
 RefreshClicker;$clickDelay.Add_ValueChanged({SaveClicker});$clickHold.Add_ValueChanged({SaveClicker});$clickGap.Add_ValueChanged({SaveClicker});$pin.Add_CheckedChanged({SaveClicker})
 # ---- Shutdown tab (same task name as the console launcher)
 Add Label $p5 'Shut the whole PC down at:' 10 20 250 24 | Out-Null
@@ -659,7 +706,7 @@ function SetRunningUi([bool]$active){
     $stopMacro.Enabled=$active;$play.Enabled=!$active;UpdateMacroEditor
 }
 function Stop1([string]$msg='Macro stopped.'){
-    try{ReleaseHeld}finally{$script:on=$false;$script:run=$null;$script:phase='Idle';$script:next=[datetime]::MinValue;$script:target=$null;$script:clickAgain=$null;SetRunningUi $false;SetMacroStatus $msg}
+    try{ReleaseHeld}finally{$script:on=$false;$script:run=$null;$script:phase='Idle';$script:next=[datetime]::MinValue;$script:target=$null;$script:clickAgain=$null;$script:runningClicker=$false;SetRunningUi $false;SyncClickMarkers;SetMacroStatus $msg}
 }
 function ValidateMacro($m){
     if(!$m -or !$m.Steps.Count){throw 'Add at least one action.'}
@@ -677,8 +724,8 @@ function StartMacro([bool]$once,[bool]$clicker=$false){
         $m=CurrentMacro
         if($clicker){$lines=@(foreach($pt in $script:clickPoints){if(!$pt.Screen){throw 'Move old click points once to save screen coordinates.'};"Gap $([int]$clickGap.Value) ClickScreen $($pt.X) $($pt.Y) $([int]$clickHold.Value)"});$m=MacroRecord 'Auto Clicker' ([double]$clickDelay.Value) 3 $true $lines}
         ValidateMacro $m;if(OldTimerRunning){throw 'Stop the older Esc timer first.'}
-        $script:run=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$script:once=$once;$script:next=Get-Date;$script:due=$script:next;$script:phase='Cycle';$script:on=$true
-        SetRunningUi $true;SetMacroStatus ('Running: '+$m.Name+' | F8 stops')
+        $script:run=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$script:runningClicker=$clicker;$script:once=$once;$script:next=Get-Date;$script:due=$script:next;$script:phase='Cycle';$script:on=$true
+        SetRunningUi $true;SyncClickMarkers;SetMacroStatus ('Running: '+$m.Name+' | F8 stops')
     }catch{SetMacroStatus $_.Exception.Message}
 }
 function Toggle {if($script:editorOpen){return};if($script:on){Stop1}else{if($tabs.SelectedTab -eq $pc){StartMacro $false $true;return};if($tabs.SelectedTab -ne $p2){SetMacroStatus 'Open Macros and select the macro first.';return};StartMacro $false}}
@@ -765,7 +812,7 @@ $t.Add_Tick({try{
     RunTick
 }catch{if($script:on){Stop1 ('Macro error: '+$_.Exception.Message)}else{SetMacroStatus ('Panel error: '+$_.Exception.Message)}}})
 try{if(Test-Path -LiteralPath $srvf){$serverData=ConvertFrom-Json -InputObject (Get-Content -LiteralPath $srvf -Raw);foreach($s in @($serverData)){if($s){[void]$servers.Add(@{name=$s.name;link=$s.link})}}}}catch{SetMacroStatus 'Could not load saved private servers.'}
-$f.Add_Shown({$f.TopMost=$pin.Checked});$f.Add_FormClosing({$t.Stop();try{ReleaseHeld}finally{$script:on=$false};SaveMacros;SaveClicker})
+$f.Add_Shown({$f.TopMost=$pin.Checked});$f.Add_FormClosing({$t.Stop();try{ReleaseHeld}finally{$script:on=$false};ClearClickMarkers;SaveMacros;SaveClicker})
 ReloadSrv;LoadAcc;LoadGames;Refresh1;HelpBuild;LoadMacroLibrary;RefreshShutdown;$t.Start()
 
 # ---- V26 Git updater: only the known origin, clean main, fast-forward updates.
@@ -774,7 +821,7 @@ $script:gitPath=$null; $script:updateJob=$null; $script:restartTool=$false
 $script:updateStarted=[datetime]::MinValue; $script:remoteCommit=$null
 $script:backupRef='refs/roblox-tool/previous'
 $script:updateOrigin='https://github.com/irincovictor-cmd/Roblox-tool.git'
-$upVersion=Add Label $pu 'Installed version: V28 Preview' 12 15 510 32
+$upVersion=Add Label $pu 'Installed version: V29 Preview' 12 15 510 32
 $upState=Add Label $pu 'Checking repository configuration...' 12 53 510 100
 $upCheck=Btn $pu 'Check for updates' 12 160 245 {CheckToolUpdate}
 $upInstall=Btn $pu 'Update and restart' 270 160 245 {ApplyToolUpdate $false}
