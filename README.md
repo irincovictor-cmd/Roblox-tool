@@ -1,3 +1,6 @@
+## V27 update notes
+Use Updates > Check for updates > Update and restart. If the updater fails, close the control panel and run `git pull --ff-only` from the clone. Strict image guards require recapture after Roblox restarts. Auto-arrangement is off by default; Arrange now remains available. Drag the red circle and use the floating Confirm position or Cancel button. Keep the dashboard clear of target regions when pinned.
+
 # Roblox Tool — V26 Preview
 
 Windows 10/11. Run `Roblox Tool.bat` from the root of the authenticated Git clone. The GUI and launcher are combined in one file. Existing local data under `%LOCALAPPDATA%\RobloxDualLauncher` is not migrated or uploaded.
