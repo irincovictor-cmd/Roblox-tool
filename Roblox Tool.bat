@@ -170,7 +170,7 @@ function Arrange { $a=@(Players); $n=$a.Count; if(!$n){ return }
     [void][W]::MoveWindow($h,($z[0]-$l),($z[1]-$t),($z[2]+$l+$rr),($z[3]+$t+$b),$true) } }
 
 $f=New-Object Windows.Forms.Form
-$f.Text='Roblox Control Panel | V29 Preview'; $f.ClientSize='560,635'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
+$f.Text='Roblox Control Panel | V30 Preview'; $f.ClientSize='560,635'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
 $f.Font=New-Object Drawing.Font('Segoe UI',10); $f.FormBorderStyle='FixedSingle'; $f.MaximizeBox=$false; $f.TopMost=$true
 function Add($type,$parent,$text,$x,$y,$w,$h) { $c=New-Object "Windows.Forms.$type"; $c.Text=$text; $c.SetBounds($x,$y,$w,$h); $parent.Controls.Add($c); $c }
 function Btn($p,$t,$x,$y,$w,$act) { $b=Add Button $p $t $x $y $w 34; $b.FlatStyle='Flat'; $b.BackColor='#3a3d4d'; $b.Add_Click($act); $b }
@@ -424,13 +424,43 @@ function RebuildClickMarkers {
     SyncClickMarkers
 }
 $clickConfig=Join-Path $data 'clicker-v28.json'
+$script:loadingClickTiming=$false
+$script:clickTimingReady=$false
 Add Label $pc 'AUTO CLICKER - saved points' 10 12 520 26|Out-Null
-Add Label $pc 'Click duration (ms)' 10 48 220 24|Out-Null;$clickHold=Num $pc 240 44 1 60000 10
-Add Label $pc 'Wait after click (ms)' 10 82 220 24|Out-Null;$clickGap=Num $pc 240 78 0 86400000 10
+$clickHoldLabel=Add Label $pc 'Click duration (ms)' 10 48 220 24;$clickHold=Num $pc 240 44 1 60000 10
+$clickGapLabel=Add Label $pc 'Wait after click (ms)' 10 82 220 24;$clickGap=Num $pc 240 78 0 86400000 10
 Add Label $pc 'Delay after pass (ms)' 10 116 220 24|Out-Null;$clickDelay=Num $pc 240 112 0 86400000 500
 $clickList=Add ListBox $pc '' 10 150 520 210
-function SaveClicker {try{[IO.File]::WriteAllText($clickConfig,([pscustomobject]@{Points=@($script:clickPoints.ToArray());Delay=[int]$clickDelay.Value;Hold=[int]$clickHold.Value;Gap=[int]$clickGap.Value;TopMost=$pin.Checked}|ConvertTo-Json -Depth 5))}catch{SetMacroStatus $_.Exception.Message}}
-function RefreshClicker {$clickList.Items.Clear();$i=0;foreach($pt in $script:clickPoints){$i++;$label=if($pt.Screen){"X: $($pt.X), Y: $($pt.Y)"}else{'Old point - move once to save screen position'};[void]$clickList.Items.Add("$i. $label")};RebuildClickMarkers}
+function SaveClicker {try{[IO.File]::WriteAllText($clickConfig,([pscustomobject]@{Points=@($script:clickPoints.ToArray());Delay=[int]$clickDelay.Value;Hold=10;Gap=10;TopMost=$pin.Checked}|ConvertTo-Json -Depth 5))}catch{SetMacroStatus $_.Exception.Message}}
+function ClickPointText($pt,[int]$i){
+    $label=if($pt.Screen){"X: $($pt.X), Y: $($pt.Y)"}else{'Old point - move once'}
+    "$($i+1). $label | $($pt.Hold) ms click | $($pt.Gap) ms wait"
+}
+function SetClickTimingUi{
+    $script:loadingClickTiming=$true
+    try{
+        $i=$clickList.SelectedIndex;$valid=$i -ge 0 -and $i -lt $script:clickPoints.Count
+        $clickHold.Enabled=$clickGap.Enabled=($valid -and !$script:on)
+        $clickHoldLabel.Text=if($valid){"Point $($i+1): click (ms)"}else{'Select point: click (ms)'}
+        $clickGapLabel.Text=if($valid){"Point $($i+1): wait (ms)"}else{'Select point: wait (ms)'}
+        if($valid){$pt=$script:clickPoints[$i];$clickHold.Value=[int]$pt.Hold;$clickGap.Value=[int]$pt.Gap}
+    }finally{$script:loadingClickTiming=$false}
+}
+function SavePointTiming{
+    if(!$script:clickTimingReady -or $script:loadingClickTiming -or $script:on){return}
+    $i=$clickList.SelectedIndex;if($i -lt 0 -or $i -ge $script:clickPoints.Count){return}
+    $pt=$script:clickPoints[$i];$pt.Hold=[int]$clickHold.Value;$pt.Gap=[int]$clickGap.Value
+    $script:loadingClickTiming=$true
+    try{$clickList.Items[$i]=ClickPointText $pt $i;$clickList.SelectedIndex=$i}finally{$script:loadingClickTiming=$false}
+    SaveClicker
+}
+function RefreshClicker([int]$selection=-1){
+    $script:loadingClickTiming=$true
+    try{$clickList.Items.Clear();for($i=0;$i -lt $script:clickPoints.Count;$i++){[void]$clickList.Items.Add((ClickPointText $script:clickPoints[$i] $i))}
+        if($script:clickPoints.Count){$clickList.SelectedIndex=[Math]::Max(0,[Math]::Min($selection,$script:clickPoints.Count-1))}
+    }finally{$script:loadingClickTiming=$false}
+    SetClickTimingUi;RebuildClickMarkers
+}
 function DragClickPoint($initial=$null) {
     $wasEditor=$script:editorOpen;$script:editorOpen=$true;$f.Hide();$o=$null;$confirm=$null;$positionTimer=$null
     try{$r=[Windows.Forms.Screen]::FromPoint([Windows.Forms.Cursor]::Position).WorkingArea
@@ -456,20 +486,25 @@ function DragClickPoint($initial=$null) {
         [pscustomobject]@{X=[int]$x;Y=[int]$y;Screen=$true}
     }catch{SetMacroStatus $_.Exception.Message}finally{if($positionTimer){$positionTimer.Stop();$positionTimer.Dispose()};if($confirm){$confirm.Dispose()};if($o){$o.Dispose()};$f.Show();$f.TopMost=$pin.Checked;$f.Activate();$script:editorOpen=$wasEditor;SyncClickMarkers}
 }
-$addClick=Btn $pc '+ Add point' 10 370 165 {$q=DragClickPoint;if($q){[void]$script:clickPoints.Add($q);RefreshClicker;SaveClicker}}
-$moveClick=Btn $pc 'Move point' 180 370 165 {$i=$clickList.SelectedIndex;if($i -ge 0){$q=DragClickPoint $script:clickPoints[$i];if($q){$script:clickPoints[$i]=$q;RefreshClicker;SaveClicker}}}
-$deleteClick=Btn $pc 'Remove point' 350 370 180 {$i=$clickList.SelectedIndex;if($i -ge 0){$script:clickPoints.RemoveAt($i);RefreshClicker;SaveClicker}}
+$addClick=Btn $pc '+ Add point' 10 370 165 {$q=DragClickPoint;if($q){[void]$script:clickPoints.Add(($q|Add-Member -NotePropertyMembers @{Hold=10;Gap=10} -PassThru));RefreshClicker ($script:clickPoints.Count-1);SaveClicker}}
+$moveClick=Btn $pc 'Move point' 180 370 165 {$i=$clickList.SelectedIndex;if($i -ge 0){$q=DragClickPoint $script:clickPoints[$i];if($q){$old=$script:clickPoints[$i];$script:clickPoints[$i]=($q|Add-Member -NotePropertyMembers @{Hold=[int]$old.Hold;Gap=[int]$old.Gap} -PassThru);RefreshClicker $i;SaveClicker}}}
+$deleteClick=Btn $pc 'Remove point' 350 370 180 {$i=$clickList.SelectedIndex;if($i -ge 0){$script:clickPoints.RemoveAt($i);RefreshClicker $i;SaveClicker}}
 $clickOnce=Btn $pc 'Run once' 10 418 150 {StartMacro $true $true}
 $clickStart=Btn $pc 'Start (F6)' 166 418 190 {StartMacro $false $true};$clickStart.BackColor='#2e8b57'
 $clickStop=Btn $pc 'Stop (F8)' 362 418 168 {Stop1};$clickStop.Enabled=$false
 Add Label $pc 'Click points use exact screen coordinates. F8 stops.' 10 462 520 55|Out-Null
 try{
     $source=$clickConfig;if(!(Test-Path $source)){$source=Join-Path $data 'clicker-v25.json'}
-    if(Test-Path $source){$db=Get-Content -LiteralPath $source -Raw|ConvertFrom-Json;foreach($pt in @($db.Points)){if($pt){[void]$script:clickPoints.Add($pt)}};$clickDelay.Value=$db.Delay;if($db.PSObject.Properties['Hold']){$clickHold.Value=$db.Hold};if($db.PSObject.Properties['Gap']){$clickGap.Value=$db.Gap};if($db.PSObject.Properties['TopMost']){$pin.Checked=[bool]$db.TopMost}}
+    if(Test-Path $source){$db=Get-Content -LiteralPath $source -Raw|ConvertFrom-Json;$defaultHold=10;$defaultGap=10;if($db.PSObject.Properties['Hold']){$defaultHold=[int]$db.Hold};if($db.PSObject.Properties['Gap']){$defaultGap=[int]$db.Gap};foreach($pt in @($db.Points)){if($pt){
+        $h=$defaultHold;$g=$defaultGap;if($pt.PSObject.Properties['Hold']){$h=[int]$pt.Hold};if($pt.PSObject.Properties['Gap']){$g=[int]$pt.Gap}
+        $pt|Add-Member -NotePropertyName Hold -NotePropertyValue ([Math]::Max(1,[Math]::Min(60000,$h))) -Force
+        $pt|Add-Member -NotePropertyName Gap -NotePropertyValue ([Math]::Max(0,[Math]::Min(86400000,$g))) -Force
+        [void]$script:clickPoints.Add($pt)
+    }};$clickDelay.Value=$db.Delay;if($db.PSObject.Properties['TopMost']){$pin.Checked=[bool]$db.TopMost}}
 }catch{SetMacroStatus 'Could not load clicker settings.'}
 $tabs.Add_SelectedIndexChanged({SyncClickMarkers})
 $f.Add_VisibleChanged({SyncClickMarkers})
-RefreshClicker;$clickDelay.Add_ValueChanged({SaveClicker});$clickHold.Add_ValueChanged({SaveClicker});$clickGap.Add_ValueChanged({SaveClicker});$pin.Add_CheckedChanged({SaveClicker})
+RefreshClicker;$script:clickTimingReady=$true;$clickList.Add_SelectedIndexChanged({if(!$script:loadingClickTiming){SetClickTimingUi}});$clickDelay.Add_ValueChanged({SaveClicker});$clickHold.Add_ValueChanged({SavePointTiming});$clickGap.Add_ValueChanged({SavePointTiming});$pin.Add_CheckedChanged({SaveClicker})
 # ---- Shutdown tab (same task name as the console launcher)
 Add Label $p5 'Shut the whole PC down at:' 10 20 250 24 | Out-Null
 $dt=Add DateTimePicker $p5 '' 270 16 140 28; $dt.Format='Custom'; $dt.CustomFormat='h:mm tt'; $dt.ShowUpDown=$true; $dt.Value=(Get-Date).AddHours(1)
@@ -702,7 +737,7 @@ function ReleaseHeld {
     else{[W]::mouse_event([uint32]$h.Up,0,0,0,[UIntPtr]::Zero)}
 }
 function SetRunningUi([bool]$active){
-    $f.TopMost=$pin.Checked;foreach($c in @($addClick,$moveClick,$deleteClick,$clickOnce,$clickStart,$clickDelay,$clickHold,$clickGap)){$c.Enabled=!$active};$clickStop.Enabled=$active;$newMacro.Enabled=!$active;$macroPick.Enabled=!$active
+    $f.TopMost=$pin.Checked;foreach($c in @($addClick,$moveClick,$deleteClick,$clickOnce,$clickStart,$clickDelay,$clickHold,$clickGap)){$c.Enabled=!$active};$clickStop.Enabled=$active;$newMacro.Enabled=!$active;$macroPick.Enabled=!$active;SetClickTimingUi
     $stopMacro.Enabled=$active;$play.Enabled=!$active;UpdateMacroEditor
 }
 function Stop1([string]$msg='Macro stopped.'){
@@ -722,7 +757,7 @@ function OldTimerRunning {
 function StartMacro([bool]$once,[bool]$clicker=$false){
     if($script:on){return};try{
         $m=CurrentMacro
-        if($clicker){$lines=@(foreach($pt in $script:clickPoints){if(!$pt.Screen){throw 'Move old click points once to save screen coordinates.'};"Gap $([int]$clickGap.Value) ClickScreen $($pt.X) $($pt.Y) $([int]$clickHold.Value)"});$m=MacroRecord 'Auto Clicker' ([double]$clickDelay.Value) 3 $true $lines}
+        if($clicker){$lines=@(foreach($pt in $script:clickPoints){if(!$pt.Screen){throw 'Move old click points once to save screen coordinates.'};"Gap $([int]$pt.Gap) ClickScreen $($pt.X) $($pt.Y) $([int]$pt.Hold)"});$m=MacroRecord 'Auto Clicker' ([double]$clickDelay.Value) 3 $true $lines}
         ValidateMacro $m;if(OldTimerRunning){throw 'Stop the older Esc timer first.'}
         $script:run=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$script:runningClicker=$clicker;$script:once=$once;$script:next=Get-Date;$script:due=$script:next;$script:phase='Cycle';$script:on=$true
         SetRunningUi $true;SyncClickMarkers;SetMacroStatus ('Running: '+$m.Name+' | F8 stops')
@@ -821,7 +856,7 @@ $script:gitPath=$null; $script:updateJob=$null; $script:restartTool=$false
 $script:updateStarted=[datetime]::MinValue; $script:remoteCommit=$null
 $script:backupRef='refs/roblox-tool/previous'
 $script:updateOrigin='https://github.com/irincovictor-cmd/Roblox-tool.git'
-$upVersion=Add Label $pu 'Installed version: V29 Preview' 12 15 510 32
+$upVersion=Add Label $pu 'Installed version: V30 Preview' 12 15 510 32
 $upState=Add Label $pu 'Checking repository configuration...' 12 53 510 100
 $upCheck=Btn $pu 'Check for updates' 12 160 245 {CheckToolUpdate}
 $upInstall=Btn $pu 'Update and restart' 270 160 245 {ApplyToolUpdate $false}
