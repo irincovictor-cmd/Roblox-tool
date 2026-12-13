@@ -1,0 +1,12 @@
+*.exe
+*.zip
+*.log
+*.bak
+*.json
+*.png
+*.jpg
+*.webp
+.env
+RobloxDualLauncher/
+Tools/
+snips/
