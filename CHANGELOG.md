@@ -1,3 +1,12 @@
+## V29 Preview
+- Persistent numbered red click markers on the Auto Clicker tab and during Auto Clicker execution.
+- Markers are click-through, refreshed when points change, and hidden during positioning or macro execution.
+- Windows GUI and click-through behavior require local verification.
+
+## V28 Preview
+- Screen-coordinate click points and independent fixed-region image actions.
+- Configurable hold and wait timing; removed window target dropdown and macro-wide condition.
+
 ## V27 Preview
 - Always-on-top respects the saved toggle during execution and after positioning.
 - Window discovery no longer rearranges games; optional launch arrangement defaults off and the launcher flag is corrected.
