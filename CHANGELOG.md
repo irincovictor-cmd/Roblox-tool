@@ -1,35 +1,46 @@
-## V29 Preview
-- Persistent numbered red click markers on the Auto Clicker tab and during Auto Clicker execution.
-- Markers are click-through, refreshed when points change, and hidden during positioning or macro execution.
-- Windows GUI and click-through behavior require local verification.
+## V42 Preview
+- A recording is saved as one action that keeps press lengths, pauses and keys held together. Edit renames it, sets repeat and wait, or splits it into separate actions.
+- Export/import covers recordings. Older versions cannot read a recording action.
+- Windows runtime untested.
 
-## V28 Preview
-- Screen-coordinate click points and independent fixed-region image actions.
-- Configurable hold and wait timing; removed window target dropdown and macro-wide condition.
+## V41 Preview
+- Action list redrawn with double buffering: no flicker while dragging. The dragged row follows the pointer and other rows slide to open a space; scrolling is smooth.
+- A drop no longer reloads the list; click circles refresh shortly after. Thumbnails are cached. Background process scan pauses during a drag.
+- Macro execution and saved data unchanged. Windows runtime untested.
 
-## V27 Preview
-- Always-on-top respects the saved toggle during execution and after positioning.
-- Window discovery no longer rearranges games; optional launch arrangement defaults off and the launcher flag is corrected.
-- Floating click-marker confirmation with live coordinates and Cancel.
-- Image guards default to original process/window and fixed relative capture region; across-target matching is opt-in. Old captures must be recaptured for strict mode.
-- Windows runtime verification pending.
+## V40 Preview
+- Smoother drag reorder: steady auto-scroll, one row per wheel notch, gold drop line, Esc cancels, list keeps its scroll position after changes.
+- Multi-select with Ctrl/Shift+click (Ctrl+A all): move, copy or remove together. Ctrl+Up/Down moves the selection.
+- Action list is taller. Macro execution and saved data unchanged. Windows runtime untested.
 
-# Changelog
+## V39 Preview
+- Record button: captures left/right clicks, holds and supported keys into the current macro. F8 or the floating bar stops. Drags are skipped; overlapping keys replay one after another.
+- Action list thumbnails are larger and mark the click spot.
+- Pointer now eases to each click point instead of jumping.
+- Saved data format unchanged. Windows runtime untested.
 
-## V26 Preview
-- Unified BAT entrypoint with embedded GUI and console launcher.
-- Updates tab with startup and manual checks, fast-forward install, restart and local rollback.
-- Reused V25 application-data paths and input engine.
-- Windows runtime tests pending.
+## V38 Preview
+- New window layout: sidebar navigation, page titles, consistent dark theme for the dashboard, action dialogs and floating bar.
+- Action list shortcuts: Enter edit, Del remove, Ctrl+D duplicate, Ctrl+Z undo (last 30 list changes, this session only).
+- "Select all" now toggles all / none. Clearer macro labels and tooltips.
+- Windows installer (Setup.exe) with shortcuts and uninstaller, plus a portable ZIP.
+- Macro engine, launcher logic and saved data format unchanged. Windows runtime untested.
 
-# Changelog
+## V37.2 Preview
+- Anchor compact controls to the current dashboard position on start/resume.
+- Eye button temporarily hides layout markers and disables marker hit-testing until shown again.
+- No changes to macro execution, saved data or import/export. Windows runtime untested.
 
-## V25 — development preview
-- Separate Auto Clicker tab with draggable red point placement and saved relative points.
-- Optional per-action image condition, capture preview, test, threshold, selected-action thumbnail, and skip-on-mismatch.
-- Millisecond action durations and repeat intervals; timer polling reduced from 50 to 15 ms.
-- Always-on-top checkbox, disabled temporarily during execution.
-- Separate V25 macro data file; legacy conditions retained. Launcher unchanged.
+## V37.1 Preview
+- Correct C# using-block scope in layout reference thumbnail constructor.
+- Display detailed startup compiler errors.
+- Windows compilation and runtime tests pending. No macro or configuration behavior changed.
 
-## V23 — uploaded baseline
-Saved games library, unified macro editor, fixed-region image conditions, existing launcher and shutdown controls.
+# V37 Preview
+- Optional conditional children integrated into Image Detect editor; empty list restores default click.
+- Small screenshot thumbnails for point clicks, portable exports, and layout adjustments.
+- Global Edit Layout with movable click circles and resizable image rectangles, selected reference thumbnail, and Save/Cancel.
+- Proportional coordinate and region scaling on import, scaled reference matching with existing dimming check.
+- Floating Pause/Stop bar; dashboard Resume; F6 start/pause/resume, F8 stop.
+- Separate V37 macro data file, preserves prior files.
+- Launcher unchanged. Windows live testing pending.

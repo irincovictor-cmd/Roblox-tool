@@ -17,8 +17,8 @@ exit /b %RESULT%
 :PS
 try {
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing,Microsoft.VisualBasic
-Add-Type -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
-using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text;
+Add-Type -ErrorAction Stop -ErrorVariable +startupCompileErrors -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text; using SWF=System.Windows.Forms;
 public static class W {
  [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
  delegate bool EP(IntPtr h,IntPtr l);
@@ -36,6 +36,23 @@ public static class W {
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out R r);
  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h,int a,out R r,int s);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+ // Standard Win32 mouse input. No device emulation or game-specific hooks.
+ [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+  public int dx,dy; public uint mouseData,dwFlags,time; public UIntPtr dwExtraInfo;
+ }
+ [StructLayout(LayoutKind.Sequential)] struct MouseInputPacket {
+  public uint type; public MouseInput mouse;
+ }
+ [DllImport("user32.dll",SetLastError=true)] static extern uint SendInput(uint n,MouseInputPacket[] inputs,int size);
+ public static void MovePointer(int x,int y){
+  Rectangle v=System.Windows.Forms.SystemInformation.VirtualScreen;
+  if(!v.Contains(x,y)) throw new ArgumentOutOfRangeException("point","Point is outside the virtual desktop.");
+  int nx=(int)(((2L*((long)x-v.Left)+1)*65536L)/(2L*v.Width));
+  int ny=(int)(((2L*((long)y-v.Top)+1)*65536L)/(2L*v.Height));
+  MouseInputPacket packet=new MouseInputPacket{type=0,mouse=new MouseInput{dx=nx,dy=ny,dwFlags=0x0001|0x4000|0x8000}};
+  if(SendInput(1,new MouseInputPacket[]{packet},Marshal.SizeOf(typeof(MouseInputPacket)))!=1)
+   throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),"Windows did not accept the mouse movement event.");
+ }
  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int k);
  [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint c,uint t);
  [DllImport("user32.dll")] public static extern void keybd_event(byte v,byte s,uint f,UIntPtr e);
@@ -94,18 +111,416 @@ public sealed class ClickMarker : System.Windows.Forms.Form {
   }
  }
 }
+public sealed class MacroRow : IDisposable {
+ public string Line, Caption; public Image Thumb;
+ static readonly Dictionary<string,Bitmap> cache=new Dictionary<string,Bitmap>();
+ public MacroRow(string line,string caption,string path,bool mark,int x,int y){
+  Line=line; Caption=caption; if(String.IsNullOrEmpty(path))return;
+  string key=path+"|"+mark+"|"+x+"|"+y; Bitmap ready; if(cache.TryGetValue(key,out ready)){Thumb=ready;return;}
+  try{using(var i=Image.FromFile(path)){
+   var b=new Bitmap(72,44); using(var g=Graphics.FromImage(b)){
+    g.Clear(Color.FromArgb(70,74,86));
+    float k=Math.Min(70f/i.Width,42f/i.Height), w=i.Width*k, h=i.Height*k, left=(72-w)/2, top=(44-h)/2;
+    g.DrawImage(i,left,top,w,h);
+    if(mark){
+     var v=System.Windows.Forms.SystemInformation.VirtualScreen;
+     float cx=left+Math.Min(48,x-v.Left)*k, cy=top+Math.Min(32,y-v.Top)*k;
+     g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+     using(var halo=new Pen(Color.White,4))g.DrawEllipse(halo,cx-6,cy-6,12,12);
+     using(var red=new Pen(Color.Red,2)){g.DrawEllipse(red,cx-6,cy-6,12,12);g.FillEllipse(Brushes.Red,cx-1.5f,cy-1.5f,3,3);}
+    }
+   }
+   Thumb=b; cache[key]=b;
+  }}catch{}
+ }
+ public override string ToString(){return Caption;}
+ public void Dispose(){Thumb=null;}
+}
+// Fully self-painted, double-buffered list: rows are never erased on screen, so dragging cannot flicker.
+public sealed class MacroList : SWF.Control {
+ public readonly List<object> Items=new List<object>();
+ readonly List<object> chosen=new List<object>();
+ readonly Dictionary<object,float> shown=new Dictionary<object,float>();
+ readonly SWF.Timer frame=new SWF.Timer();
+ readonly System.Diagnostics.Stopwatch clock=new System.Diagnostics.Stopwatch();
+ public int ItemHeight=48;
+ public SWF.SelectionMode SelectionMode=SWF.SelectionMode.One;
+ public event EventHandler Reordered;
+ float scroll, wanted; int anchor, caret, collapse=-1, gap; Point press, mouse; float grab; object lead;
+ bool armed, dragging, barDrag, updating; float barGrab;
+ public bool Dragging {get{return dragging;}}
+ public MacroList(){
+  SetStyle(SWF.ControlStyles.UserPaint|SWF.ControlStyles.AllPaintingInWmPaint|SWF.ControlStyles.OptimizedDoubleBuffer|SWF.ControlStyles.ResizeRedraw|SWF.ControlStyles.Selectable,true);
+  TabStop=true;BackColor=Color.FromArgb(33,36,43);ForeColor=Color.FromArgb(233,235,239);
+  frame.Interval=15;frame.Tick+=Step;
+ }
+ bool Multi {get{return SelectionMode==SWF.SelectionMode.MultiExtended;}}
+ public void BeginUpdate(){updating=true;}
+ public void EndUpdate(){updating=false;scroll=wanted=Limit(wanted);Invalidate();}
+ public bool GetSelected(int i){return chosen.Contains(Items[i]);}
+ public void SetSelected(int i,bool on){if(on){if(!chosen.Contains(Items[i]))chosen.Add(Items[i]);}else chosen.Remove(Items[i]);Invalidate();}
+ public int[] SelectedIndices {get{var l=new List<int>();for(int i=0;i<Items.Count;i++)if(chosen.Contains(Items[i]))l.Add(i);return l.ToArray();}}
+ public int SelectedIndex {
+  get{var s=SelectedIndices;return s.Length>0?s[0]:-1;}
+  set{chosen.Clear();if(value>=0&&value<Items.Count){chosen.Add(Items[value]);anchor=caret=value;Reveal(value);}Invalidate();}
+ }
+ public int TopIndex {get{return (int)(wanted/ItemHeight);}set{scroll=wanted=Limit(value*ItemHeight);Invalidate();}}
+ public void SelectAll(){if(!Multi)return;Only(0,Items.Count-1);}
+ void Only(int a,int b){chosen.Clear();for(int i=Math.Max(0,Math.Min(a,b));i<=Math.Min(Items.Count-1,Math.Max(a,b));i++)chosen.Add(Items[i]);Invalidate();}
+ float Limit(float v){int rows=dragging?Items.Count-chosen.Count+1:Items.Count;return Math.Max(0,Math.Min(v,Math.Max(0,rows*ItemHeight-ClientSize.Height)));}
+ void Reveal(int i){float top=i*ItemHeight;if(top<wanted)wanted=Limit(top);else if(top+ItemHeight>wanted+ClientSize.Height)wanted=Limit(top+ItemHeight-ClientSize.Height);if(!IsHandleCreated)scroll=wanted;else Animate();}
+ void Animate(){if(!frame.Enabled){clock.Reset();clock.Start();frame.Start();}}
+ List<object> Others(){var l=new List<object>();foreach(var o in Items)if(!chosen.Contains(o))l.Add(o);return l;}
+ // Every moving thing eases toward its target once per frame, then the timer stops.
+ void Step(object sender,EventArgs args){
+  float seconds=Math.Min(0.05f,(float)clock.Elapsed.TotalSeconds);clock.Reset();clock.Start();
+  float ease=1-(float)Math.Exp(-seconds*22);bool busy=false;
+  if(dragging){
+   int depth=mouse.Y<36?mouse.Y-36:mouse.Y>ClientSize.Height-36?mouse.Y-(ClientSize.Height-36):0;
+   if(depth!=0){
+    float near=Math.Min(36,Math.Abs(depth))/36f, far=Math.Min(80,Math.Max(0,Math.Abs(depth)-36))/80f;
+    wanted=scroll=Limit(scroll+Math.Sign(depth)*(50+190*near+360*far)*seconds);
+   }
+   Aim();busy=true;
+  }
+  if(Math.Abs(wanted-scroll)>0.5f){scroll+=(wanted-scroll)*ease;busy=true;}else scroll=wanted;
+  var keys=new List<object>(shown.Keys);
+  foreach(var o in keys){float at=shown[o]*(1-ease);if(Math.Abs(at)<0.5f)shown.Remove(o);else{shown[o]=at;busy=true;}}
+  Invalidate();Update();if(!busy)frame.Stop();
+ }
+ int RowAt(int y){int i=(int)((y+scroll)/ItemHeight);return y>=0&&i>=0&&i<Items.Count?i:-1;}
+ bool HasBar {get{return Items.Count*ItemHeight>ClientSize.Height;}}
+ Rectangle Thumb(){float all=Items.Count*ItemHeight;int h=Math.Max(28,(int)(ClientSize.Height*ClientSize.Height/all));int y=(int)((ClientSize.Height-h)*scroll/Math.Max(1,all-ClientSize.Height));return new Rectangle(ClientSize.Width-10,y,8,h);}
+ protected override void OnMouseDown(SWF.MouseEventArgs e){
+  base.OnMouseDown(e);Focus();if(e.Button!=SWF.MouseButtons.Left)return;Cancel();
+  if(HasBar&&e.X>=ClientSize.Width-12){var t=Thumb();barDrag=true;barGrab=t.Contains(e.Location)?e.Y-t.Y:t.Height/2f;Bar(e.Y);return;}
+  int i=RowAt(e.Y);if(i<0){chosen.Clear();Invalidate();return;}
+  var k=SWF.Control.ModifierKeys;
+  if(Multi&&(k&SWF.Keys.Control)!=0){SetSelected(i,!GetSelected(i));anchor=caret=i;return;}
+  if(Multi&&(k&SWF.Keys.Shift)!=0){Only(Math.Min(anchor,Items.Count-1),i);caret=i;}
+  else{anchor=caret=i;if(!GetSelected(i))Only(i,i);else if(chosen.Count>1)collapse=i;}
+  if(e.Clicks>1){Only(i,i);collapse=-1;return;}
+  armed=true;press=mouse=e.Location;lead=Items[i];grab=e.Y+scroll-i*ItemHeight;
+ }
+ void Bar(int y){var t=Thumb();float all=Items.Count*ItemHeight;wanted=scroll=Limit((y-barGrab)*(all-ClientSize.Height)/Math.Max(1,ClientSize.Height-t.Height));Invalidate();}
+ protected override void OnMouseMove(SWF.MouseEventArgs e){
+  base.OnMouseMove(e);if(barDrag){Bar(e.Y);return;}
+  if(!armed||e.Button!=SWF.MouseButtons.Left)return;mouse=e.Location;
+  if(!dragging){if(Math.Abs(e.Y-press.Y)<5&&Math.Abs(e.X-press.X)<5)return;Lift();}
+  Aim();Animate();Invalidate();
+ }
+ // Rows stay where they are on screen at the moment of lifting, then glide to their new places.
+ void Lift(){
+  int before=0;for(int i=0;i<Items.Count&&Items[i]!=lead;i++)if(!chosen.Contains(Items[i]))before++;
+  shown.Clear();int k=0;
+  for(int i=0;i<Items.Count;i++){if(chosen.Contains(Items[i]))continue;float from=i*ItemHeight,to=(k+(k>=before?1:0))*ItemHeight;if(from!=to)shown[Items[i]]=from-to;k++;}
+  dragging=true;collapse=-1;gap=before;Cursor=SWF.Cursors.SizeNS;Animate();
+ }
+ void Aim(){
+  int count=Items.Count-chosen.Count;
+  int next=Math.Max(0,Math.Min(count,(int)Math.Floor((mouse.Y+scroll-grab+ItemHeight/2f)/ItemHeight)));
+  if(next==gap)return;var rest=Others();
+  for(int k=0;k<rest.Count;k++){
+   int was=k+(k>=gap?1:0),now=k+(k>=next?1:0);if(was==now)continue;
+   float offset;shown.TryGetValue(rest[k],out offset);shown[rest[k]]=offset+(was-now)*ItemHeight;
+  }
+  gap=next;
+ }
+ protected override void OnMouseUp(SWF.MouseEventArgs e){
+  barDrag=false;
+  if(dragging)Drop();else if(collapse>=0&&collapse<Items.Count)Only(collapse,collapse);
+  armed=false;collapse=-1;base.OnMouseUp(e);
+ }
+ void Drop(){
+  var before=new List<object>(Items);var rest=Others();var moving=new List<object>();foreach(var o in Items)if(chosen.Contains(o))moving.Add(o);
+  float ghost=mouse.Y+scroll-grab;int lift=moving.IndexOf(lead);
+  rest.InsertRange(Math.Min(gap,rest.Count),moving);
+  // Rows below the gap move from "one row of space" to "as many rows as were dropped".
+  for(int i=0;i<rest.Count;i++){
+   var o=rest[i];float offset;shown.TryGetValue(o,out offset);
+   if(chosen.Contains(o))offset=ghost+(moving.IndexOf(o)-lift)*ItemHeight-i*ItemHeight;
+   else if(i>=gap+moving.Count)offset+=(1-moving.Count)*ItemHeight;
+   if(Math.Abs(offset)>0.5f)shown[o]=Math.Max(-ClientSize.Height,Math.Min(ClientSize.Height,offset));else shown.Remove(o);
+  }
+  dragging=false;armed=false;Cursor=SWF.Cursors.Default;
+  Items.Clear();Items.AddRange(rest);anchor=caret=Math.Min(gap,Items.Count-1);wanted=Limit(wanted);Animate();Invalidate();
+  bool changed=false;for(int i=0;i<Items.Count;i++)if(Items[i]!=before[i]){changed=true;break;}
+  if(changed&&Reordered!=null)Reordered(this,EventArgs.Empty);
+ }
+ void Cancel(){armed=false;barDrag=false;collapse=-1;if(!dragging)return;dragging=false;shown.Clear();Cursor=SWF.Cursors.Default;wanted=scroll=Limit(wanted);Invalidate();}
+ protected override void OnMouseCaptureChanged(EventArgs e){base.OnMouseCaptureChanged(e);if(dragging&&!Capture&&(SWF.Control.MouseButtons&SWF.MouseButtons.Left)!=0)Cancel();}
+ protected override void OnMouseWheel(SWF.MouseEventArgs e){
+  var h=e as SWF.HandledMouseEventArgs;if(h!=null)h.Handled=true;
+  wanted=Limit(wanted-e.Delta/120f*ItemHeight);Animate();
+ }
+ protected override bool IsInputKey(SWF.Keys key){var c=key&SWF.Keys.KeyCode;return c==SWF.Keys.Up||c==SWF.Keys.Down||base.IsInputKey(key);}
+ protected override void OnKeyDown(SWF.KeyEventArgs e){
+  if(e.KeyCode==SWF.Keys.Escape&&dragging){Cancel();e.Handled=true;return;}
+  base.OnKeyDown(e);if(e.Handled||e.Control||Items.Count==0)return;
+  int to=caret;
+  if(e.KeyCode==SWF.Keys.Up)to--;else if(e.KeyCode==SWF.Keys.Down)to++;else if(e.KeyCode==SWF.Keys.Home)to=0;else if(e.KeyCode==SWF.Keys.End)to=Items.Count-1;else return;
+  to=Math.Max(0,Math.Min(Items.Count-1,to));
+  if(Multi&&e.Shift)Only(Math.Min(anchor,Items.Count-1),to);else{Only(to,to);anchor=to;}
+  caret=to;Reveal(to);e.Handled=true;
+ }
+ public void MoveBy(int step){
+  var s=SelectedIndices;if(s.Length==0)return;
+  int to=step<0?Math.Max(0,s[0]-1):Math.Min(Items.Count,s[s.Length-1]+2);
+  int target=to;foreach(int i in s)if(i<to)target--;
+  if(target==s[0]&&s[s.Length-1]-s[0]==s.Length-1)return;
+  var before=new List<object>(Items);var rest=Others();var moving=new List<object>();foreach(int i in s)moving.Add(Items[i]);
+  rest.InsertRange(target,moving);Items.Clear();Items.AddRange(rest);
+  for(int i=0;i<Items.Count;i++){int was=before.IndexOf(Items[i]);if(was!=i)shown[Items[i]]=(was-i)*ItemHeight;}
+  anchor=caret=target;Reveal(step<0?target:target+moving.Count-1);Animate();Invalidate();
+  if(Reordered!=null)Reordered(this,EventArgs.Empty);
+ }
+ protected override void OnEnabledChanged(EventArgs e){base.OnEnabledChanged(e);Cancel();Invalidate();}
+ void Draw(Graphics g,object item,int number,int y,int width,bool selected,int extra){
+  var row=item as MacroRow;if(row==null||y>ClientSize.Height||y+ItemHeight<0)return;
+  using(var b=new SolidBrush(selected?Color.FromArgb(52,86,150):BackColor))g.FillRectangle(b,0,y,width,ItemHeight);
+  using(var p=new Pen(Color.FromArgb(48,52,63)))g.DrawLine(p,0,y+ItemHeight-1,width,y+ItemHeight-1);
+  var color=Enabled?ForeColor:Color.FromArgb(130,135,145);
+  var centre=SWF.TextFormatFlags.VerticalCenter|SWF.TextFormatFlags.NoPrefix;
+  SWF.TextRenderer.DrawText(g,number.ToString("00"),Font,new Rectangle(2,y+3,26,ItemHeight-6),color,centre);
+  if(row.Thumb!=null)g.DrawImage(row.Thumb,28,y+2,72,44);
+  int right=extra>0?44:4;
+  SWF.TextRenderer.DrawText(g,row.Caption,Font,new Rectangle(108,y+2,Math.Max(1,width-108-right),ItemHeight-4),color,centre|SWF.TextFormatFlags.EndEllipsis|SWF.TextFormatFlags.WordBreak);
+  if(extra>0){g.FillRectangle(Brushes.Gold,width-42,y+13,36,22);SWF.TextRenderer.DrawText(g,"+"+extra,Font,new Rectangle(width-42,y+13,36,22),Color.Black,centre|SWF.TextFormatFlags.HorizontalCenter);}
+ }
+ protected override void OnPaint(SWF.PaintEventArgs e){
+  var g=e.Graphics;g.Clear(BackColor);if(updating)return;
+  int width=ClientSize.Width-(HasBar?12:0);
+  var rest=dragging?Others():Items;
+  for(int k=0;k<rest.Count;k++){
+   var o=rest[k];float offset;shown.TryGetValue(o,out offset);int slot=dragging&&k>=gap?k+1:k;
+   Draw(g,o,(dragging&&k>=gap?k+chosen.Count:k)+1,(int)Math.Round(slot*ItemHeight+offset-scroll),width,chosen.Contains(o),0);
+  }
+  if(dragging){
+   using(var p=new Pen(Color.Gold,2)){p.DashStyle=System.Drawing.Drawing2D.DashStyle.Dash;g.DrawRectangle(p,2,(int)(gap*ItemHeight-scroll)+2,width-5,ItemHeight-5);}
+   int y=(int)Math.Max(0,Math.Min(ClientSize.Height-ItemHeight,mouse.Y-grab));
+   Draw(g,lead,gap+1,y,width,true,chosen.Count-1);
+   using(var p=new Pen(Color.White))g.DrawRectangle(p,0,y,width-1,ItemHeight-1);
+  }
+  if(HasBar)using(var b=new SolidBrush(Color.FromArgb(105,112,128)))g.FillRectangle(b,Thumb());
+ }
+ public void ClearRows(){Cancel();Items.Clear();chosen.Clear();shown.Clear();anchor=caret=0;Invalidate();}
+ protected override void Dispose(bool disposing){if(disposing){frame.Dispose();Items.Clear();}base.Dispose(disposing);}
+}
+public sealed class CompactNumber : System.Windows.Forms.NumericUpDown {
+ protected override void UpdateEditText() {
+  base.UpdateEditText();
+  if(DecimalPlaces>0){
+   string formatted=Value.ToString("0.#########",System.Globalization.CultureInfo.CurrentCulture);
+   if(Text!=formatted){ChangingText=true;Text=formatted;}
+  }
+ }
+}
+public sealed class LayoutItem : IDisposable {
+ public string Id, Label, LinkedId; public bool IsRegion; public Rectangle Area, Original; public Image Thumb;
+ public LayoutItem(string id,string label,bool region,int x,int y,int w,int h,string path,string linked){
+  Id=id;Label=label;IsRegion=region;Area=Original=new Rectangle(x,y,w,h);LinkedId=linked;
+  if(!String.IsNullOrEmpty(path))try{using(var src=Image.FromFile(path)){double scale=Math.Min(1.0,Math.Min(140.0/src.Width,90.0/src.Height));Thumb=new Bitmap(src,Math.Max(1,(int)Math.Round(src.Width*scale)),Math.Max(1,(int)Math.Round(src.Height*scale)));}}catch{}
+ }
+ public override string ToString(){return Label;}
+ public void Dispose(){if(Thumb!=null){Thumb.Dispose();Thumb=null;}}
+}
+public sealed class LayoutEditor : System.Windows.Forms.Form {
+ readonly Rectangle desktop; readonly Bitmap snapshot; readonly LayoutItem[] items;
+ readonly System.Windows.Forms.Panel toolbar; readonly System.Windows.Forms.ComboBox selector;
+ readonly System.Windows.Forms.PictureBox reference; readonly System.Windows.Forms.Label info;
+ LayoutItem selected, active, linked; Point start; Rectangle original, linkedOriginal;
+ int edges; bool movingToolbar; Point toolbarStart, toolbarOrigin; bool changing; bool markersVisible=true;
+ public LayoutEditor(LayoutItem[] entries){
+  items=entries;desktop=System.Windows.Forms.SystemInformation.VirtualScreen;
+  snapshot=new Bitmap(desktop.Width,desktop.Height,PixelFormat.Format24bppRgb);
+  using(var g=Graphics.FromImage(snapshot))g.CopyFromScreen(desktop.Location,Point.Empty,desktop.Size);
+  AutoScaleMode=System.Windows.Forms.AutoScaleMode.None;FormBorderStyle=System.Windows.Forms.FormBorderStyle.None;StartPosition=System.Windows.Forms.FormStartPosition.Manual;
+  Bounds=desktop;TopMost=true;ShowInTaskbar=false;KeyPreview=true;DoubleBuffered=true;
+  toolbar=new System.Windows.Forms.Panel{BackColor=Color.FromArgb(31,34,43),Size=new Size(490,118),Location=new Point(Math.Max(4,System.Windows.Forms.Screen.PrimaryScreen.Bounds.Left-desktop.Left+12),Math.Max(4,System.Windows.Forms.Screen.PrimaryScreen.Bounds.Top-desktop.Top+12))};
+  var head=new System.Windows.Forms.Label{Text="EDIT LAYOUT - select, drag or resize; drag this bar",ForeColor=Color.White,Location=new Point(8,4),Size=new Size(472,20),Cursor=System.Windows.Forms.Cursors.SizeAll};toolbar.Controls.Add(head);
+  head.MouseDown+=(o,e)=>{if(e.Button==System.Windows.Forms.MouseButtons.Left){movingToolbar=true;toolbarStart=System.Windows.Forms.Cursor.Position;toolbarOrigin=toolbar.Location;head.Capture=true;}};
+  head.MouseMove+=(o,e)=>{if(movingToolbar){var q=System.Windows.Forms.Cursor.Position;toolbar.Location=new Point(Math.Max(0,Math.Min(ClientSize.Width-toolbar.Width,toolbarOrigin.X+q.X-toolbarStart.X)),Math.Max(0,Math.Min(ClientSize.Height-toolbar.Height,toolbarOrigin.Y+q.Y-toolbarStart.Y)));}};
+  head.MouseUp+=(o,e)=>{movingToolbar=false;head.Capture=false;};
+  selector=new System.Windows.Forms.ComboBox{DropDownStyle=System.Windows.Forms.ComboBoxStyle.DropDownList,Location=new Point(8,28),Size=new Size(252,26)};toolbar.Controls.Add(selector);
+  var eye=new System.Windows.Forms.Button{Text="",Location=new Point(266,28),Size=new Size(42,26),ForeColor=Color.White,FlatStyle=System.Windows.Forms.FlatStyle.Flat,AccessibleName="Hide layout markers"};toolbar.Controls.Add(eye);
+  eye.Paint+=(o,e)=>{var g=e.Graphics;g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;using(var pen=new Pen(Color.White,1.6f)){g.DrawEllipse(pen,10,6,21,12);g.DrawEllipse(pen,18,9,5,5);if(!markersVisible)g.DrawLine(pen,10,19,31,5);}};
+  eye.Click+=(o,e)=>{markersVisible=!markersVisible;active=null;linked=null;Capture=false;Cursor=System.Windows.Forms.Cursors.Default;eye.Invalidate();eye.AccessibleName=markersVisible?"Hide layout markers":"Show layout markers";Invalidate();};
+  reference=new System.Windows.Forms.PictureBox{Location=new Point(325,27),Size=new Size(153,81),SizeMode=System.Windows.Forms.PictureBoxSizeMode.Zoom,BackColor=Color.FromArgb(17,20,27)};toolbar.Controls.Add(reference);
+  info=new System.Windows.Forms.Label{Location=new Point(8,55),Size=new Size(310,24),ForeColor=Color.Gainsboro};toolbar.Controls.Add(info);
+  var save=new System.Windows.Forms.Button{Text="Save layout",Location=new Point(8,82),Size=new Size(146,28),BackColor=Color.SeaGreen,ForeColor=Color.White,FlatStyle=System.Windows.Forms.FlatStyle.Flat};toolbar.Controls.Add(save);
+  var cancel=new System.Windows.Forms.Button{Text="Cancel",Location=new Point(162,82),Size=new Size(146,28),ForeColor=Color.White,FlatStyle=System.Windows.Forms.FlatStyle.Flat};toolbar.Controls.Add(cancel);
+  save.Click+=(o,e)=>{DialogResult=System.Windows.Forms.DialogResult.OK;Close();};cancel.Click+=(o,e)=>{DialogResult=System.Windows.Forms.DialogResult.Cancel;Close();};
+  Controls.Add(toolbar);foreach(var item in items)selector.Items.Add(item);
+  selector.SelectedIndexChanged+=(o,e)=>{if(!changing)SelectItem(selector.SelectedItem as LayoutItem);};if(items.Length>0)selector.SelectedIndex=0;
+ }
+ Rectangle Local(Rectangle r){r.Offset(-desktop.Left,-desktop.Top);return r;}
+ Point ScreenPoint(Point p){return new Point(p.X+desktop.Left,p.Y+desktop.Top);}
+ void SelectItem(LayoutItem item){selected=item;changing=true;selector.SelectedItem=item;changing=false;reference.Image=item==null?null:item.Thumb;UpdateInfo();Invalidate();}
+ void UpdateInfo(){if(selected==null){info.Text="Select a marker";return;}var r=selected.Area;info.Text=selected.IsRegion?String.Format("X {0} Y {1} | {2} x {3} px",r.X,r.Y,r.Width,r.Height):String.Format("Click X {0} Y {1}",r.X+r.Width/2,r.Y+r.Height/2);}
+ static Point Center(Rectangle r){return new Point(r.X+r.Width/2,r.Y+r.Height/2);}
+ static int Clamp(int x,int lo,int hi){return Math.Max(lo,Math.Min(x,hi));}
+ int EdgeAt(Rectangle r,Point p){int m=8;if(p.X<r.Left-m||p.X>r.Right+m||p.Y<r.Top-m||p.Y>r.Bottom+m)return 0;int edge=0;
+  if(Math.Abs(p.X-r.Left)<=m)edge|=1;else if(Math.Abs(p.X-r.Right)<=m)edge|=2;
+  if(Math.Abs(p.Y-r.Top)<=m)edge|=4;else if(Math.Abs(p.Y-r.Bottom)<=m)edge|=8;return edge;
+ }
+ LayoutItem Hit(Point p,out int edge){edge=0;if(!markersVisible)return null;if(selected!=null&&selected.IsRegion){edge=EdgeAt(selected.Area,p);if(edge!=0)return selected;}
+  for(int i=items.Length-1;i>=0;i--){var a=items[i];if(!a.IsRegion&&a.Area.Contains(p))return a;}
+  for(int i=items.Length-1;i>=0;i--){var a=items[i];if(a.IsRegion){edge=EdgeAt(a.Area,p);if(edge!=0||a.Area.Contains(p))return a;}}edge=0;return null;
+ }
+ protected override void OnPaint(System.Windows.Forms.PaintEventArgs e){base.OnPaint(e);var g=e.Graphics;g.DrawImageUnscaled(snapshot,0,0);if(!markersVisible)return;g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+  foreach(var item in items)if(item.IsRegion)DrawItem(g,item);foreach(var item in items)if(!item.IsRegion)DrawItem(g,item);if(selected!=null)DrawItem(g,selected);
+ }
+ void DrawItem(Graphics g,LayoutItem item){var r=Local(item.Area);var color=item.IsRegion?Color.LimeGreen:Color.Red;bool chosen=item==selected;
+  using(var pen=new Pen(chosen?Color.White:color,chosen?3:2))using(var accent=new Pen(color,2))using(var bg=new SolidBrush(Color.FromArgb(215,18,20,26)))using(var text=new SolidBrush(Color.White)){
+   if(item.IsRegion){g.DrawRectangle(pen,r);g.DrawRectangle(accent,r);if(chosen){foreach(int x in new int[]{r.Left,r.Left+r.Width/2,r.Right})foreach(int y in new int[]{r.Top,r.Top+r.Height/2,r.Bottom})if(x!=r.Left+r.Width/2||y!=r.Top+r.Height/2){g.FillRectangle(Brushes.White,x-4,y-4,8,8);g.DrawRectangle(accent,x-4,y-4,8,8);}}}
+   else {g.DrawEllipse(pen,r);g.DrawEllipse(accent,r);var c=Center(r);g.DrawLine(pen,c.X-5,c.Y,c.X+5,c.Y);g.DrawLine(pen,c.X,c.Y-5,c.X,c.Y+5);}
+   string label=item.Label;var sz=g.MeasureString(label,Font);int lx=Math.Max(0,Math.Min(ClientSize.Width-(int)sz.Width-8,r.Left)),ly=Math.Max(0,r.Top-20);g.FillRectangle(bg,lx,ly,sz.Width+8,20);g.DrawString(label,Font,text,lx+4,ly+2);
+   // The reference in the movable toolbar follows the selected region; it is not part of the captured screen.
+  }
+ }
+ protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e){base.OnMouseDown(e);if(e.Button!=System.Windows.Forms.MouseButtons.Left)return;Point p=ScreenPoint(e.Location);int edge;var item=Hit(p,out edge);if(item==null)return;SelectItem(item);active=item;start=p;original=item.Area;edges=edge;linked=null;
+  if(item.IsRegion&&!String.IsNullOrEmpty(item.LinkedId)){foreach(var other in items)if(other.Id==item.LinkedId){linked=other;linkedOriginal=other.Area;break;}}Capture=true;
+ }
+ protected override void OnMouseMove(System.Windows.Forms.MouseEventArgs e){base.OnMouseMove(e);Point p=ScreenPoint(e.Location);if(active==null){int edge;var hit=Hit(p,out edge);Cursor=hit==null?System.Windows.Forms.Cursors.Default:edge==0?System.Windows.Forms.Cursors.SizeAll:(edge==1||edge==2)?System.Windows.Forms.Cursors.SizeWE:(edge==4||edge==8)?System.Windows.Forms.Cursors.SizeNS:(edge==5||edge==10)?System.Windows.Forms.Cursors.SizeNWSE:System.Windows.Forms.Cursors.SizeNESW;return;}
+  int dx=p.X-start.X,dy=p.Y-start.Y;Rectangle q=original;
+  if(!active.IsRegion){var c=Center(original);int x=Clamp(c.X+dx,desktop.Left,desktop.Right-1),y=Clamp(c.Y+dy,desktop.Top,desktop.Bottom-1);q.X=x-q.Width/2;q.Y=y-q.Height/2;}
+  else if(edges==0){q.X=Clamp(q.X+dx,desktop.Left,Math.Max(desktop.Left,desktop.Right-q.Width));q.Y=Clamp(q.Y+dy,desktop.Top,Math.Max(desktop.Top,desktop.Bottom-q.Height));}
+  else{int l=q.Left,t=q.Top,r=q.Right,b=q.Bottom;if((edges&1)!=0)l=Clamp(l+dx,desktop.Left,r-8);if((edges&2)!=0)r=Clamp(r+dx,l+8,desktop.Right);if((edges&4)!=0)t=Clamp(t+dy,desktop.Top,b-8);if((edges&8)!=0)b=Clamp(b+dy,t+8,desktop.Bottom);q=Rectangle.FromLTRB(l,t,r,b);}
+  active.Area=q;if(linked!=null){var c=Center(linkedOriginal);int x=Clamp(q.X+(int)Math.Round((c.X-original.X)*q.Width/(double)Math.Max(1,original.Width)),desktop.Left,desktop.Right-1),y=Clamp(q.Y+(int)Math.Round((c.Y-original.Y)*q.Height/(double)Math.Max(1,original.Height)),desktop.Top,desktop.Bottom-1);linked.Area=new Rectangle(x-linkedOriginal.Width/2,y-linkedOriginal.Height/2,linkedOriginal.Width,linkedOriginal.Height);}
+  UpdateInfo();Invalidate();
+ }
+ protected override void OnMouseUp(System.Windows.Forms.MouseEventArgs e){active=null;linked=null;Capture=false;base.OnMouseUp(e);}
+ protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e){if(e.KeyCode==System.Windows.Forms.Keys.Escape){DialogResult=System.Windows.Forms.DialogResult.Cancel;Close();e.Handled=true;}base.OnKeyDown(e);}
+ public void SavePointThumb(string id,string path){foreach(var item in items)if(item.Id==id&&!item.IsRegion){var c=Center(item.Area);var r=Rectangle.Intersect(desktop,new Rectangle(c.X-48,c.Y-32,96,64));if(r.Width<=0||r.Height<=0)return;r=Local(r);using(var b=snapshot.Clone(r,PixelFormat.Format24bppRgb))b.Save(path,ImageFormat.Png);return;}}
+ protected override void Dispose(bool disposing){if(disposing){reference.Image=null;foreach(var item in items)item.Dispose();snapshot.Dispose();}base.Dispose(disposing);}
+}
+public sealed class FloatingControls : System.Windows.Forms.Form {
+ protected override bool ShowWithoutActivation {get{return true;}}
+ protected override System.Windows.Forms.CreateParams CreateParams {get{var p=base.CreateParams;p.ExStyle|=0x08000000|0x00000080;return p;}}
+}
 public static class Img {
  static Bitmap Grab(int x,int y,int w,int h){ var b=new Bitmap(w,h,PixelFormat.Format24bppRgb); using(var g=Graphics.FromImage(b)) g.CopyFromScreen(x,y,0,0,new Size(w,h)); return b; }
  public static void Save(string p,int x,int y,int w,int h){ using(var b=Grab(x,y,w,h)) b.Save(p,ImageFormat.Png); }
- public static double Diff(string p,int x,int y,int w,int h){
-  using(var a=new Bitmap(p)) using(var b=Grab(x,y,w,h)){
-   if(a.Width!=w||a.Height!=h) return 255;
+ public static double[] Compare(string p,int x,int y,int w,int h){
+  using(var source=new Bitmap(p)) using(var a=new Bitmap(w,h,PixelFormat.Format24bppRgb)) using(var b=Grab(x,y,w,h)){
+   using(var g=Graphics.FromImage(a)){
+    g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+    g.PixelOffsetMode=System.Drawing.Drawing2D.PixelOffsetMode.Half;
+    if(source.Width==w&&source.Height==h)g.DrawImageUnscaled(source,0,0);
+    else g.DrawImage(source,new Rectangle(0,0,w,h),0,0,source.Width,source.Height,GraphicsUnit.Pixel);
+   }
    var r=new Rectangle(0,0,w,h);
-   var da=a.LockBits(r,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb); var db=b.LockBits(r,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
-   long sum=0,n=0;
-   for(int j=0;j<h;j+=2){ long pa=da.Scan0.ToInt64()+(long)j*da.Stride, pb=db.Scan0.ToInt64()+(long)j*db.Stride;
-    for(int i=0;i<w*3-2;i+=6){ for(int c=0;c<3;c++){ sum+=Math.Abs(Marshal.ReadByte(new IntPtr(pa+i+c))-Marshal.ReadByte(new IntPtr(pb+i+c))); n++; } } }
-   a.UnlockBits(da); b.UnlockBits(db); return n==0?255:(double)sum/n; } }
+   var da=a.LockBits(r,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+   try {var db=b.LockBits(r,ImageLockMode.ReadOnly,PixelFormat.Format24bppRgb);
+    try {long sum=0,n=0,bright=0,darker=0;double before=0,after=0;
+     for(int j=0;j<h;j+=2){long pa=da.Scan0.ToInt64()+(long)j*da.Stride,pb=db.Scan0.ToInt64()+(long)j*db.Stride;
+      for(int i=0;i<w*3-2;i+=6){int aB=Marshal.ReadByte(new IntPtr(pa+i)),aG=Marshal.ReadByte(new IntPtr(pa+i+1)),aR=Marshal.ReadByte(new IntPtr(pa+i+2));
+       int bB=Marshal.ReadByte(new IntPtr(pb+i)),bG=Marshal.ReadByte(new IntPtr(pb+i+1)),bR=Marshal.ReadByte(new IntPtr(pb+i+2));
+       sum+=Math.Abs(aB-bB)+Math.Abs(aG-bG)+Math.Abs(aR-bR);n+=3;
+       double l1=.2126*aR+.7152*aG+.0722*aB,l2=.2126*bR+.7152*bG+.0722*bB;
+       if(l1>=32){bright++;before+=l1;after+=l2;if(l1-l2>=2 && l2<=l1*.98)darker++;}
+      }
+     }
+     return new double[]{n==0?0:100-(double)sum/n/2.55,before==0?0:100*(before-after)/before,bright==0?0:100.0*darker/bright};
+    }finally{b.UnlockBits(db);}
+   }finally{a.UnlockBits(da);}
+  }
+ }
+}
+'@
+Add-Type -ErrorAction Stop -ErrorVariable +startupCompileErrors -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
+using System; using System.Drawing; using System.Runtime.InteropServices; using System.Windows.Forms;
+public sealed class NavButton : Button {
+ bool on;
+ public NavButton(){FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;TextAlign=ContentAlignment.MiddleLeft;Padding=new Padding(12,0,0,0);Cursor=Cursors.Hand;Mark(false);}
+ public void Mark(bool value){on=value;BackColor=on?Ui.Raised:Ui.Surface;ForeColor=on?Ui.Fore:Ui.Muted;Invalidate();}
+ protected override void OnPaint(PaintEventArgs e){base.OnPaint(e);if(on)using(var b=new SolidBrush(Ui.Accent))e.Graphics.FillRectangle(b,0,6,3,Height-12);}
+}
+public static class Ui {
+ public static readonly Color Back=Color.FromArgb(24,26,31), Surface=Color.FromArgb(33,36,43), Raised=Color.FromArgb(48,52,63),
+  Fore=Color.FromArgb(233,235,239), Muted=Color.FromArgb(156,163,176), Accent=Color.FromArgb(86,150,255),
+  Go=Color.FromArgb(40,140,96), Halt=Color.FromArgb(166,66,76);
+ [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int attr,ref int value,int size);
+ static void Title(IntPtr h){try{int on=1;DwmSetWindowAttribute(h,20,ref on,4);}catch{}}
+ public static void Window(Form f){
+  f.BackColor=Back;f.ForeColor=Fore;
+  if(f.IsHandleCreated)Title(f.Handle);else f.HandleCreated+=delegate{Title(f.Handle);};
+  Apply(f);
+ }
+ static void Style(Button b){
+  int old=b.BackColor.ToArgb();
+  Color fill=old==Color.FromArgb(46,139,87).ToArgb()?Go:old==Color.FromArgb(134,67,74).ToArgb()?Halt:Raised;
+  b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;b.Cursor=Cursors.Hand;b.ForeColor=Fore;
+  b.BackColor=b.Enabled?fill:Surface;
+  b.EnabledChanged+=delegate{b.BackColor=b.Enabled?fill:Surface;};
+ }
+ public static void Apply(Control root){
+  foreach(Control c in root.Controls){
+   if(c is NavButton)continue;
+   if(c is Button)Style((Button)c);
+   else if(c is TabPage){c.BackColor=Back;c.ForeColor=Fore;}
+   else if(c is RichTextBox){c.BackColor=Surface;}
+   else if(c is TextBoxBase){c.BackColor=Surface;c.ForeColor=Fore;if(c is TextBox)((TextBox)c).BorderStyle=BorderStyle.FixedSingle;}
+   else if(c is ComboBox){((ComboBox)c).FlatStyle=FlatStyle.Flat;c.BackColor=Surface;c.ForeColor=Fore;}
+   else if(c is ListBox){c.BackColor=Surface;c.ForeColor=Fore;((ListBox)c).BorderStyle=BorderStyle.None;}
+   else if(c is NumericUpDown){c.BackColor=Surface;c.ForeColor=Fore;((NumericUpDown)c).BorderStyle=BorderStyle.FixedSingle;continue;}
+   Apply(c);
+  }
+ }
+}
+'@
+Add-Type -ErrorAction Stop -ErrorVariable +startupCompileErrors -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Diagnostics; using System.Drawing; using System.Drawing.Imaging; using System.IO; using System.Runtime.InteropServices; using System.Windows.Forms;
+public sealed class RecEvent { public bool Mouse, Right, Drag; public string Key="", Thumb=""; public int X, Y; public long Down, Up=-1; }
+// Runs only between Record and Stop, while the on-screen recording bar is visible.
+public sealed class InputRecorder : IDisposable {
+ [DllImport("user32.dll")] static extern short GetAsyncKeyState(int k);
+ public readonly List<RecEvent> Events=new List<RecEvent>();
+ readonly Dictionary<int,string> keys=new Dictionary<int,string>();
+ readonly Dictionary<int,RecEvent> held=new Dictionary<int,RecEvent>();
+ readonly Timer timer=new Timer(); readonly Stopwatch clock=new Stopwatch();
+ readonly string folder; readonly Control ignore; bool armed;
+ public InputRecorder(string folder,Control ignore){
+  this.folder=folder;this.ignore=ignore;
+  keys[1]="";keys[2]="";
+  keys[27]="Esc";keys[32]="Space";keys[13]="Enter";keys[9]="Tab";keys[16]="Shift";keys[17]="Ctrl";keys[18]="Alt";
+  keys[37]="Left";keys[38]="Up";keys[39]="Right";keys[40]="Down";
+  for(int c=65;c<=90;c++)keys[c]=((char)c).ToString();
+  for(int c=48;c<=57;c++)keys[c]=((char)c).ToString();
+  for(int i=1;i<=12;i++)if(i!=6&&i!=8)keys[111+i]="F"+i;
+  timer.Interval=10;timer.Tick+=Poll;
+ }
+ public void Start(){timer.Start();}
+ public void Stop(){timer.Stop();foreach(var e in Events)if(e.Up<0)e.Up=clock.ElapsedMilliseconds;}
+ static bool IsDown(int vk){return (GetAsyncKeyState(vk)&0x8000)!=0;}
+ void Poll(object sender,EventArgs args){
+  if(!armed){foreach(var k in keys.Keys)if(IsDown(k))return;armed=true;clock.Start();return;}
+  foreach(var pair in keys){
+   int vk=pair.Key;bool down=IsDown(vk);RecEvent ev;bool was=held.TryGetValue(vk,out ev);
+   if(down&&!was){
+    Point p=Cursor.Position;
+    if(Events.Count>=500||(vk<=2&&ignore.Visible&&ignore.Bounds.Contains(p))){held[vk]=null;continue;}
+    ev=new RecEvent();ev.Down=clock.ElapsedMilliseconds;
+    if(vk<=2){ev.Mouse=true;ev.Right=vk==2;ev.X=p.X;ev.Y=p.Y;ev.Thumb=Grab(p);}else ev.Key=pair.Value;
+    held[vk]=ev;Events.Add(ev);
+   }else if(!down&&was){
+    if(ev!=null){ev.Up=clock.ElapsedMilliseconds;if(ev.Mouse){Point p=Cursor.Position;ev.Drag=Math.Abs(p.X-ev.X)>12||Math.Abs(p.Y-ev.Y)>12;}}
+    held.Remove(vk);
+   }
+  }
+ }
+ string Grab(Point p){
+  try{
+   var r=Rectangle.Intersect(SystemInformation.VirtualScreen,new Rectangle(p.X-48,p.Y-32,96,64));
+   var path=Path.Combine(folder,Guid.NewGuid().ToString("N")+".png");
+   using(var b=new Bitmap(r.Width,r.Height,PixelFormat.Format24bppRgb)){
+    using(var g=Graphics.FromImage(b))g.CopyFromScreen(r.X,r.Y,0,0,r.Size);
+    b.Save(path,ImageFormat.Png);
+   }
+   return path;
+  }catch{return "";}
+ }
+ public void Dispose(){timer.Dispose();}
 }
 '@
 [void][W]::SetProcessDPIAware()
@@ -170,16 +585,51 @@ function Arrange { $a=@(Players); $n=$a.Count; if(!$n){ return }
     [void][W]::MoveWindow($h,($z[0]-$l),($z[1]-$t),($z[2]+$l+$rr),($z[3]+$t+$b),$true) } }
 
 $f=New-Object Windows.Forms.Form
-$f.Text='Roblox Control Panel | V30 Preview'; $f.ClientSize='560,635'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
+$f.Text='Roblox Tool'; $f.ClientSize='708,672'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
 $f.Font=New-Object Drawing.Font('Segoe UI',10); $f.FormBorderStyle='FixedSingle'; $f.MaximizeBox=$false; $f.TopMost=$true
 function Add($type,$parent,$text,$x,$y,$w,$h) { $c=New-Object "Windows.Forms.$type"; $c.Text=$text; $c.SetBounds($x,$y,$w,$h); $parent.Controls.Add($c); $c }
 function Btn($p,$t,$x,$y,$w,$act) { $b=Add Button $p $t $x $y $w 34; $b.FlatStyle='Flat'; $b.BackColor='#3a3d4d'; $b.Add_Click($act); $b }
-function Num($p,$x,$y,$min,$max,$val,$dec=0) { $n=Add NumericUpDown $p '' $x $y 90 28; $n.DecimalPlaces=$dec; $n.Minimum=$min; $n.Maximum=$max; $n.Value=$val; $n }
-$tabs=Add TabControl $f '' 8 8 544 574; $tabs.Font=New-Object Drawing.Font('Segoe UI',9)
+function PanelInput([string]$message,[string]$title,[string]$initial='') {
+    $owner=[Windows.Forms.Form]::ActiveForm;if(!$owner -or !$owner.Visible){$owner=$f}
+    $oldEditor=$script:editorOpen;$script:editorOpen=$true
+    $dialog=New-Object Windows.Forms.Form
+    try {
+        $dialog.Text=$title;$dialog.ClientSize='470,170';$dialog.StartPosition='CenterParent';$dialog.FormBorderStyle='FixedDialog';$dialog.MaximizeBox=$false;$dialog.MinimizeBox=$false;$dialog.ShowInTaskbar=$false;$dialog.TopMost=$owner.TopMost;$dialog.Font=$f.Font
+        $null=Add Label $dialog $message 12 12 446 64
+        $entry=Add TextBox $dialog $initial 12 78 446 28
+        $ok=Add Button $dialog 'OK' 254 122 98 32;$ok.DialogResult=[Windows.Forms.DialogResult]::OK
+        $cancel=Add Button $dialog 'Cancel' 360 122 98 32;$cancel.DialogResult=[Windows.Forms.DialogResult]::Cancel
+        $dialog.AcceptButton=$ok;$dialog.CancelButton=$cancel;$dialog.ActiveControl=$entry
+        $dialog.Add_Shown({$dialog.Activate();$entry.Focus();$entry.SelectAll()})
+        [Ui]::Window($dialog)
+        if($dialog.ShowDialog($owner) -eq [Windows.Forms.DialogResult]::OK){return [string]$entry.Text};return ''
+    }finally{$dialog.Dispose();$script:editorOpen=$oldEditor;if($owner.Visible){$owner.Activate()}}
+}
+function PanelMessage([string]$message,[string]$title,[Windows.Forms.MessageBoxButtons]$buttons=[Windows.Forms.MessageBoxButtons]::OK){
+    $owner=[Windows.Forms.Form]::ActiveForm;if(!$owner -or !$owner.Visible){$owner=$f}
+    $oldEditor=$script:editorOpen;$script:editorOpen=$true
+    try{if($owner.Visible){return [Windows.Forms.MessageBox]::Show($owner,$message,$title,$buttons)};return [Windows.Forms.MessageBox]::Show($message,$title,$buttons)}finally{$script:editorOpen=$oldEditor}
+}
+function PanelError([string]$message){$status.Text=$message;[void](PanelMessage $message 'Roblox Tool error')}
+function Num($p,$x,$y,$min,$max,$val,$dec=0) { $n=New-Object CompactNumber;$n.SetBounds($x,$y,90,28);$p.Controls.Add($n); $n.DecimalPlaces=$dec; $n.Minimum=$min; $n.Maximum=$max; $n.Value=$val; $n }
+$side=Add Panel $f '' 0 0 148 672;$side.BackColor=[Ui]::Surface
+$brand=Add Label $side 'Roblox Tool' 14 14 130 26;$brand.Font=New-Object Drawing.Font('Segoe UI Semibold',12)
+$ver=Add Label $side 'V42 Preview' 15 40 120 20;$ver.ForeColor=[Ui]::Muted
+$pageTitle=Add Label $f 'Play' 164 10 520 32;$pageTitle.Font=New-Object Drawing.Font('Segoe UI Semibold',15)
+$pageHost=Add Panel $f '' 156 48 544 570
+$tabs=Add TabControl $pageHost '' -4 -5 552 580;$tabs.Font=New-Object Drawing.Font('Segoe UI',9)
+$tabs.Appearance='FlatButtons';$tabs.SizeMode='Fixed';$tabs.ItemSize=New-Object Drawing.Size(0,1)
 function Page($t) { $p=New-Object Windows.Forms.TabPage $t; $p.BackColor='#1e1f26'; $tabs.TabPages.Add($p); $p }
-$p0=Page 'Play'; $p1=Page 'Windows'; $pc=Page 'Auto Clicker'; $p2=Page 'Macros'; $p5=Page 'Shutdown'; $p6=Page 'Help'; $pu=Page 'Updates'
-$pin=Add CheckBox $f 'Always on top' 397 590 155 22;$pin.Checked=$true;$pin.Add_CheckedChanged({$f.TopMost=$pin.Checked})
-$status=Add Label $f 'Ready. Open Macros to create or run a saved action list.' 10 590 380 42
+$p0=Page 'Play'; $p1=Page 'Windows'; $p2=Page 'Macros'; $p5=Page 'Shutdown'; $p6=Page 'Help'; $pu=Page 'Updates'
+$pin=Add CheckBox $side 'Always on top' 14 636 130 24;$pin.Checked=$true;$pin.Add_CheckedChanged({$f.TopMost=$pin.Checked})
+$status=Add Label $f 'Ready. Open Macros to create or run a saved action list.' 164 624 532 42;$status.ForeColor=[Ui]::Muted
+$script:nav=@();$navIndex=0
+foreach($page in @($tabs.TabPages)){
+  $item=New-Object NavButton;$item.Text=$page.Text;$item.SetBounds(0,(78+42*$navIndex),148,38);$item.Tag=$navIndex
+  $item.Add_Click({param($sender,$e) $tabs.SelectedIndex=[int]$sender.Tag});$side.Controls.Add($item);$script:nav+=$item;$navIndex++
+}
+$script:nav[0].Mark($true)
+$tabs.Add_SelectedIndexChanged({for($n=0;$n -lt $script:nav.Count;$n++){$script:nav[$n].Mark($n -eq $tabs.SelectedIndex)};$pageTitle.Text=$tabs.SelectedTab.Text})
 
 # ---- Windows tab
 $list=Add ListBox $p1 '' 10 10 520 170
@@ -202,7 +652,7 @@ Btn $p1 'Focus selected' 10 190 125 { $p=GetSelectedPlayer; if($p){[void](Focus 
 Btn $p1 'Arrange now' 140 190 125 { Arrange } | Out-Null
 Btn $p1 'Minimize all' 270 190 125 { foreach($p in Players){ [void][W]::ShowWindow($p.H,6) } } | Out-Null
 Btn $p1 'Close selected' 400 190 130 { $p=GetSelectedPlayer
-  if($p -and [Windows.Forms.MessageBox]::Show("Close selected Roblox game (PID $($p.Id))?",'Confirm','YesNo') -eq 'Yes'){
+  if($p -and (PanelMessage "Close selected Roblox game (PID $($p.Id))?" 'Confirm' 'YesNo') -eq 'Yes'){
     if([W]::Candidate($p.H,[uint32]$p.Id)){Stop-Process -Id $p.Id -ErrorAction SilentlyContinue};Refresh1
   } } | Out-Null
 $auto=Add CheckBox $p1 'Arrange newly launched games (optional)' 10 236 520 28; $auto.Checked=$false
@@ -212,34 +662,75 @@ $windowHint=Add Label $p1 '' 10 359 520 50
 Btn $p1 'Refresh games' 10 414 160 {Refresh1} | Out-Null
 
 # ---- Unified macro workspace (one editor for clicks, keys and image conditions)
-$macroPath=Join-Path $data 'macros-v28.json'
+$macroPath=Join-Path $data 'macros-v37.json'
+$script:clickerImported=$false
 $oldMacroPath=Join-Path $data 'macros-v22.json'
-if(!(Test-Path $macroPath)){foreach($old in @((Join-Path $data 'macros-v25.json'),$oldMacroPath)){if(Test-Path $old){Copy-Item -LiteralPath $old -Destination $macroPath;break}}}
+if(!(Test-Path $macroPath)){foreach($old in @((Join-Path $data 'macros-v36.json'),(Join-Path $data 'macros-v35.json'),(Join-Path $data 'macros-v28.json'),(Join-Path $data 'macros-v25.json'),$oldMacroPath)){if(Test-Path $old){Copy-Item -LiteralPath $old -Destination $macroPath;break}}}
 $script:macros=New-Object Collections.ArrayList
 $script:editing=$false; $script:editorOpen=$false; $script:macroWritable=$true; $script:conditionBranch=0
 $script:on=$false; $script:run=$null; $script:held=$null; $script:due=[datetime]::MinValue
-$script:phase='Idle'; $script:next=[datetime]::MinValue
+$script:phase='Idle'; $script:next=[datetime]::MinValue;$script:paused=$false;$script:pauseMs=0;$script:controlBar=$null;$script:barStatus=$null
 $script:targets=@(); $script:targetIndex=0; $script:steps=@(); $script:stepIndex=0
 $script:successful=0; $script:skipped=0; $script:target=$null; $script:matchedPoint=$null
 $script:fixedTarget=$null; $script:once=$false; $script:clickAgain=$null
-function MacroRecord($name,$repeat=15,$unit=1,$targetAll=$true,$steps=@(),$condition=$null,$otherwise=@()) {
-    [pscustomobject]@{Name=[string]$name; Repeat=[double]$repeat; Unit=[int]$unit; All=[bool]$targetAll; Steps=@($steps); Condition=$condition; Otherwise=@($otherwise)}
+function MacroRecord($name,$repeat=1000,$unit=3,$targetAll=$true,$steps=@(),$condition=$null,$otherwise=@()) {
+    [pscustomobject]@{Name=[string]$name; Repeat=[double]$repeat; Unit=[int]$unit; All=[bool]$targetAll; Steps=@($steps); Condition=$condition; Otherwise=@($otherwise); CycleLimit=0}
 }
-function SetMacroStatus([string]$message) { $status.Text=$message; if($macroStatus){$macroStatus.Text=$message} }
+function SetMacroStatus([string]$message) { $status.Text=$message; if($macroStatus){$macroStatus.Text=$message};if($script:barStatus){$script:barStatus.Text=$message} }
 function SaveMacros {
     if(!$script:macroWritable){ SetMacroStatus 'Macro file could not be read. Original kept; changes are not saved.'; return }
     try {
         $tmp=$macroPath+'.tmp'
-        $obj=[pscustomobject]@{Version=1; Selected=$macroPick.SelectedIndex; Macros=@($script:macros.ToArray())}
+        $obj=[pscustomobject]@{Version=1; ClickerImported=$script:clickerImported; Selected=$macroPick.SelectedIndex; Macros=@($script:macros.ToArray())}
         [IO.File]::WriteAllText($tmp,($obj|ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
         if([IO.File]::Exists($macroPath)){ [IO.File]::Replace($tmp,$macroPath,($macroPath+'.bak')) } else { [IO.File]::Move($tmp,$macroPath) }
     } catch { SetMacroStatus ('Could not save macros: '+$_.Exception.Message) }
 }
 function CurrentMacro { $i=$macroPick.SelectedIndex; if($i -ge 0 -and $i -lt $script:macros.Count){return $script:macros[$i]} }
 function CurrentSteps { $m=CurrentMacro;if($m){@($m.Steps)} }
-function WriteSteps($steps) { $m=CurrentMacro;if($m){$m.Steps=@($steps);SaveMacros} }
+$script:undo=New-Object Collections.ArrayList
+function WriteSteps($steps) { $m=CurrentMacro;if($m){
+    if((@($m.Steps) -join "`n") -cne (@($steps) -join "`n")){[void]$script:undo.Add(@{Macro=$m;Steps=@($m.Steps)});if($script:undo.Count -gt 30){$script:undo.RemoveAt(0)}}
+    $m.Steps=@($steps);SaveMacros} }
+function UndoSteps { $m=CurrentMacro;if(!$m -or $script:on -or $script:editorOpen){return}
+    for($u=$script:undo.Count-1;$u -ge 0;$u--){if([object]::ReferenceEquals($script:undo[$u].Macro,$m)){
+        $m.Steps=@($script:undo[$u].Steps);$script:undo.RemoveAt($u);SaveMacros;RefreshSteps;SetMacroStatus 'Undid the last action list change.';return}}
+    SetMacroStatus 'Nothing to undo for this macro.' }
+function TimingUnits($parent,$x,$y){
+    UnitBox $parent $x $y @('ms','sec','min','hrs')
+}
+function TimingMs($number,$unit,[int]$minimum=0){
+    $ms=[decimal]$number.Value * @(1,1000,60000,3600000)[$unit.SelectedIndex]
+    $ms=[Math]::Round($ms,0,[MidpointRounding]::AwayFromZero)
+    if($ms -lt $minimum -or $ms -gt 86400000){throw 'Timing must be within 0 to 24 hours (duration at least 1 ms).'}
+    return [int]$ms
+}
 function DurationText([double]$ms) { if($ms -lt 1000){'{0:0} ms' -f $ms}elseif($ms -lt 60000){'{0:0.##} s' -f ($ms/1000)}elseif($ms -lt 3600000){'{0:0.##} min' -f ($ms/60000)}else{'{0:0.##} h' -f ($ms/3600000)} }
+function EncodeAction($obj){[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($obj|ConvertTo-Json -Depth 12 -Compress)))}
 function ParseStep([string]$line) {
+    if($line.StartsWith('Thumb ')){
+        $parts=$line -split ' ',3;$thumb=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]));$a=ParseStep $parts[2];$a|Add-Member NoteProperty Thumb $thumb -Force;return $a
+    }
+    if($line.StartsWith('Rec ')){
+        $rec=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(4)))|ConvertFrom-Json -ErrorAction Stop
+        $events=@($rec.Events);if(!$events.Count -or $events.Count -gt 500){throw 'Invalid recording.'}
+        $end=0;$shot=$null
+        foreach($ev in $events){
+            if([long]$ev.D -lt 0 -or [long]$ev.U -lt [long]$ev.D -or [long]$ev.U -gt 86400000){throw 'Invalid recording time.'}
+            if(!$ev.M){[void](KeyOf $ev.K)}elseif(!$shot -and $ev.T){$shot=$ev}
+            if($ev.U -gt $end){$end=$ev.U}
+        }
+        return [pscustomobject]@{Kind='recording';Name=[string]$rec.Name;Events=$events;Count=1;Gap=10;Ms=[int]$end;Location='recording';Thumb=$(if($shot){[string]$shot.T}else{''});X=$(if($shot){[int]$shot.X}else{0});Y=$(if($shot){[int]$shot.Y}else{0})}
+    }
+    if($line.StartsWith('Group ')){
+        $g=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(6)))|ConvertFrom-Json -ErrorAction Stop
+        if(!$g.Guard -or !$g.Children.Count -or $g.Children.Count -gt 500){throw 'Invalid conditional group.'}
+        return [pscustomobject]@{Kind='group';Guard=$g.Guard;Children=@($g.Children);Count=1;Gap=0;Ms=0;DefaultMs=$(if($g.DefaultMs){[int]$g.DefaultMs}else{1000});DefaultGap=$(if($null -ne $g.DefaultGap){[int]$g.DefaultGap}else{1000});DefaultCount=$(if($g.DefaultCount){[int]$g.DefaultCount}else{1})}
+    }
+    if($line.StartsWith('Repeat ')){
+        $parts=$line -split ' ',3;$n=[int]$parts[1];if($n -lt 1 -or $n -gt 100000){throw 'Repeat count must be 1 to 100000.'}
+        $a=ParseStep $parts[2];if($a.Kind -eq 'group'){throw 'Conditional groups cannot repeat as a single action.'};$a.Count=$n;return $a
+    }
     if($line.StartsWith('Gap ')){
         $parts=$line -split ' ',3;$gap=[int]$parts[1];if($gap -lt 0 -or $gap -gt 86400000){throw 'Invalid wait after action.'}
         $parsed=ParseStep $parts[2];$parsed.Gap=$gap;return $parsed
@@ -264,28 +755,38 @@ function ParseStep([string]$line) {
         if($v.Count -gt 2){throw 'Invalid key step.'}; if($v.Count -eq 2){$ms=[double]::Parse($v[1],$ci)}
     }
     if([double]::IsNaN($ms) -or [double]::IsInfinity($ms) -or $ms -lt 1 -or $ms -gt 86400000){throw 'Duration must be between 1 ms and 24 hours.'}
-    if($kind -ne 'wait' -and $ms -gt 60000){throw 'A key or mouse hold cannot exceed 60 seconds.'}
-    [pscustomobject]@{Kind=$kind; Key=$key; Ms=[int]$ms; Gap=10; Location=$loc; X=$x; Y=$y}
+    [pscustomobject]@{Kind=$kind; Key=$key; Ms=[int]$ms; Count=1; Gap=10; Location=$loc; X=$x; Y=$y}
 }
 function DescribeStep([string]$line){
     try{$a=ParseStep $line
+        if($a.Kind -eq 'group'){return "Detect image $($a.Guard.Threshold)% | $($a.Children.Count) conditional actions"}
         if($a.Kind -eq 'wait'){return "Wait $($a.Ms) ms"}
+        if($a.Kind -eq 'recording'){return "$($a.Name) | $($a.Events.Count) inputs | $([Math]::Round($a.Ms/1000,1)) s | $($a.Count)x | wait $($a.Gap) ms"}
         $name=if($a.Kind -eq 'key'){"Key $($a.Key)"}elseif($a.Guard){"Image $($a.Guard.Threshold)% $($a.Kind)"}elseif($a.Location -eq 'screen'){"$($a.Kind) at $($a.X), $($a.Y)"}else{'Old point - edit to reposition'}
-        "$name | $($a.Ms) ms | wait $($a.Gap) ms"
+        "$name | $($a.Count)x | $($a.Ms) ms | wait $($a.Gap) ms"
     }catch{'Invalid action - edit to repair'}
 }
-function RefreshSteps { $stepList.Items.Clear(); $i=0; foreach($line in @(CurrentSteps)){ $i++; [void]$stepList.Items.Add(('{0:00}   {1}' -f $i,(DescribeStep $line))) } }
+function FillActionList($control,$lines){
+    $control.BeginUpdate();$control.ClearRows();foreach($line in @($lines)){
+        $png='';$mark=$false;$mx=0;$my=0;try{$a=ParseStep $line;if($a.Guard){$png=[string]$a.Guard.Png}elseif($a.Thumb){$png=[string]$a.Thumb;if($a.Location -in @('screen','recording')){$mark=$true;$mx=[int]$a.X;$my=[int]$a.Y}}}catch{}
+        [void]$control.Items.Add([MacroRow]::new([string]$line,(DescribeStep $line),$png,$mark,$mx,$my))
+    }
+    $control.EndUpdate()
+}
+function ListLines($control){foreach($row in $control.Items){[string]$row.Line}}
+function NewActionList($parent,$x,$y,$w,$h){$l=New-Object MacroList;$l.SetBounds($x,$y,$w,$h);$l.Font=$f.Font;$parent.Controls.Add($l);return $l}
+function RefreshSteps {FillActionList $stepList @(CurrentSteps);RebuildClickMarkers}
 function UpdateMacroEditor {
     $script:editing=$true
     try{
         $m=CurrentMacro;$has=$null -ne $m
-        foreach($c in @($renameMacro,$copyMacro,$deleteMacro,$repeatNum,$repeatUnit,$stepList,$addStep,$editStep,$copyStep,$removeStep,$upStep,$downStep,$runOnce,$runMacro)){$c.Enabled=$has -and !$script:on}
-        if(!$has){$stepList.Items.Clear();return}
-        $repeatNum.Value=[decimal][Math]::Max(0.1,[Math]::Min(86400000,[double]$m.Repeat));$repeatUnit.SelectedIndex=[Math]::Max(0,[Math]::Min(3,[int]$m.Unit));RefreshSteps
+        foreach($c in @($renameMacro,$copyMacro,$deleteMacro,$repeatNum,$repeatUnit,$stepList,$addStep,$editStep,$copyStep,$removeStep,$cycleLimit,$infiniteCycles,$exportMacro,$runOnce,$runMacro,$layoutBtn)){$c.Enabled=$has -and !$script:on}
+        if(!$has){$stepList.ClearRows();ClearClickMarkers;return}
+        $repeatNum.Value=[decimal][Math]::Max(0,[Math]::Min(86400000,[double]$m.Repeat));$repeatUnit.SelectedIndex=[Math]::Max(0,[Math]::Min(3,[int]$m.Unit));$infiniteCycles.Checked=([int]$m.CycleLimit -eq 0);$cycleLimit.Value=[Math]::Max(1,[int]$m.CycleLimit);$cycleLimit.Enabled=!$script:on -and !$infiniteCycles.Checked;RefreshSteps
     }finally{$script:editing=$false}
 }
 function ReloadMacroList([int]$selection){ $script:editing=$true; try{$macroPick.Items.Clear(); foreach($m in $script:macros){[void]$macroPick.Items.Add($m.Name)}; if($script:macros.Count){$macroPick.SelectedIndex=[Math]::Max(0,[Math]::Min($selection,$script:macros.Count-1))}}finally{$script:editing=$false}; UpdateMacroEditor }
-function EditSetting { if($script:editing -or $script:on){return}; $m=CurrentMacro; if($m){$m.Repeat=[double]$repeatNum.Value; $m.Unit=$repeatUnit.SelectedIndex; SaveMacros} }
+function EditSetting { if($script:editing -or $script:on){return}; $m=CurrentMacro; if($m){$m.Repeat=[double]$repeatNum.Value; $m.Unit=$repeatUnit.SelectedIndex;$m.CycleLimit=if($infiniteCycles.Checked){0}else{[int]$cycleLimit.Value};$cycleLimit.Enabled=!$infiniteCycles.Checked; SaveMacros} }
 function GetClientFrame([IntPtr]$h) { $r=New-Object W+R; $p=New-Object W+P; if(![W]::GetClientRect($h,[ref]$r) -or ![W]::ClientToScreen($h,[ref]$p)){return $null}; if($r.Rt -le 0 -or $r.B -le 0){return $null}; [pscustomobject]@{X=$p.X;Y=$p.Y;W=$r.Rt;H=$r.B} }
 function OwnPoint([IntPtr]$h,[int]$x,[int]$y) { $fr=GetClientFrame $h; if(!$fr -or $x -lt $fr.X -or $x -ge ($fr.X+$fr.W) -or $y -lt $fr.Y -or $y -ge ($fr.Y+$fr.H)){return $false}; [W]::RootAt($x,$y) -eq $h }
 function PlayerAt([int]$x,[int]$y) { foreach($p in @(Players)){if(OwnPoint $p.H $x $y){return $p}} }
@@ -304,16 +805,20 @@ function CaptureRegion([bool]$pointOnly) {
     if($w -lt 8 -or $h -lt 8){return $null}
     [pscustomobject]@{X=[Math]::Min($st.a.X,$st.b.X);Y=[Math]::Min($st.a.Y,$st.b.Y);W=$w;H=$h}
 }
-function PickPoint($dialog){
-    $dialog.Hide();try{return DragClickPoint}finally{$dialog.Show();$dialog.Activate()}
+function HideEditorChain($dialog){
+    $forms=@();for($w=$dialog;$w -and $w -ne $f;$w=$w.Owner){if($w.Visible){$forms+=@($w);$w.Hide()}};return $forms
+}
+function RestoreEditorChain($forms){for($i=$forms.Count-1;$i -ge 0;$i--){$forms[$i].Show()};if($forms.Count){$forms[0].Activate()}}
+function PickPoint($dialog,$initial=$null){
+    $hidden=@(HideEditorChain $dialog);try{return DragClickPoint $initial}finally{RestoreEditorChain $hidden}
 }
 function CaptureActionImage($dialog){
-    $wasEditor=$script:editorOpen;$script:editorOpen=$true;if($dialog){$dialog.Hide()};$f.Hide()
+    $wasEditor=$script:editorOpen;$script:editorOpen=$true;$hidden=@(HideEditorChain $dialog);$f.Hide()
     try{
         Start-Sleep -Milliseconds 150;$z=CaptureRegion $false;Start-Sleep -Milliseconds 150;if(!$z){return}
         $png=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$z.X,$z.Y,$z.W,$z.H)
         [pscustomobject]@{Png=$png;ScreenX=[int]$z.X;ScreenY=[int]$z.Y;W=$z.W;H=$z.H;Threshold=90;NeedsCapture=$false}
-    }catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Capture failed')}finally{$script:editorOpen=$wasEditor;$f.Show();$f.TopMost=$pin.Checked;if($dialog){$dialog.Show();$dialog.Activate()}}
+    }catch{[void](PanelMessage $_.Exception.Message 'Capture failed')}finally{$script:editorOpen=$wasEditor;$f.Show();$f.TopMost=$pin.Checked;RestoreEditorChain $hidden}
 }
 function ResolveImageRegion($condition){
     if(!$condition -or $condition.NeedsCapture){return}
@@ -331,135 +836,311 @@ function MatchCondition($condition){
     $x=[int]$c.ScreenX;$y=[int]$c.ScreenY;$w=[int]$c.W;$h=[int]$c.H
     $v=[Windows.Forms.SystemInformation]::VirtualScreen
     if($w -le 0 -or $h -le 0 -or !$v.Contains([Drawing.Rectangle]::new($x,$y,$w,$h))){throw 'Captured region is off screen.'}
-    $similarity=100-([Img]::Diff([string]$c.Png,$x,$y,$w,$h)/2.55)
-    [pscustomobject]@{Hit=($similarity -ge [double]$c.Threshold);Similarity=$similarity;X=$x+[int]($w/2);Y=$y+[int]($h/2)}
+    if($script:controlBar -and $script:controlBar.Visible -and $script:controlBar.Bounds.IntersectsWith([Drawing.Rectangle]::new($x,$y,$w,$h))){throw 'Image region covered by floating controls. Move the control bar.'}
+    $scores=[Img]::Compare([string]$c.Png,$x,$y,$w,$h)
+    $similarity=$scores[0];$dimmed=($scores[1] -ge 3 -and $scores[2] -ge 60)
+    $pt=ImageClickPoint $c
+    [pscustomobject]@{Hit=($similarity -ge [double]$c.Threshold -and !$dimmed);Similarity=$similarity;Dimmed=$dimmed;BrightnessDrop=$scores[1];X=$pt.X;Y=$pt.Y}
 }
+function ImageClickPoint($guard){
+    $c=ResolveImageRegion $guard;if(!$c){return}
+    if($c.PSObject.Properties['ClickX'] -and $c.PSObject.Properties['ClickY']){return [pscustomobject]@{X=[int]$c.ClickX;Y=[int]$c.ClickY;Screen=$true}}
+    [pscustomobject]@{X=([int]$c.ScreenX+[int]($c.W/2));Y=([int]$c.ScreenY+[int]($c.H/2));Screen=$true}
+}
+
 function GetSelectedPlayer { $a=@(Players);$i=$list.SelectedIndex; if($i -ge 0 -and $i -lt $list.Items.Count -and [string]$list.Items[$i] -match 'PID (\d+)'){ $id=[int]$Matches[1];$a|Where-Object {$_.Id -eq $id}|Select-Object -First 1 } }
-function EditStepDialog([string]$existing=''){
-    $d=New-Object Windows.Forms.Form;$d.Text='Macro action';$d.ClientSize='420,410';$d.StartPosition='CenterParent';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor='#22242d';$d.ForeColor='White';$d.Font=$f.Font
+function EditStepDialog([string]$existing='',[bool]$allowGroup=$true,$owner=$null){
+    if(!$owner){$owner=$f}
+    $previousEditor=$script:editorOpen
+    $d=New-Object Windows.Forms.Form;$d.Text='Macro action';$d.ClientSize='420,650';$d.StartPosition='CenterParent';$d.FormBorderStyle='FixedDialog';$d.MaximizeBox=$false;$d.MinimizeBox=$false;$d.BackColor='#22242d';$d.ForeColor='White';$d.Font=$f.Font
     Add Label $d 'Action' 14 16 110 24|Out-Null
-    $kindBox=Add ComboBox $d '' 150 12 255 28;$kindBox.DropDownStyle='DropDownList';[void]$kindBox.Items.AddRange([object[]]@('Image-based click','Point click','Double-click','Right-click','Hold mouse','Tap key','Hold key','Wait'))
+    $kindBox=Add ComboBox $d '' 150 12 255 28;$kindBox.DropDownStyle='DropDownList';[void]$kindBox.Items.AddRange([object[]]@('Image Detect','Point click','Double-click','Right-click','Hold mouse','Tap key','Hold key','Wait'));
     $keyLabel=Add Label $d 'Key' 14 54 110 24
     $keyBox=Add ComboBox $d '' 150 50 255 28;$keyBox.DropDownStyle='DropDownList';[void]$keyBox.Items.AddRange([object[]](@('Esc','Space','Enter','Tab','Shift','Ctrl','Alt','Up','Down','Left','Right')+(65..90|ForEach-Object{[string][char]$_})+(0..9|ForEach-Object{"$_"})+(1..12|ForEach-Object{"F$_"})));$keyBox.SelectedIndex=0
-    $durationLabel=Add Label $d 'Click duration (ms)' 14 90 135 24;$duration=Num $d 150 86 1 86400000 10;$duration.Width=120
-    $gapLabel=Add Label $d 'Wait after (ms)' 14 126 135 24;$gap=Num $d 150 122 0 86400000 10;$gap.Width=120
-    $ctx=@{Point=$null;Guard=$null;Result=$null}
+    $durationLabel=Add Label $d 'Click duration' 14 90 135 24;$duration=Num $d 150 86 0 86400000 1000 9;$duration.Width=125;$durationUnit=TimingUnits $d 282 86
+    $gapLabel=Add Label $d 'Wait after' 14 126 135 24;$gap=Num $d 150 122 0 86400000 1000 9;$gap.Width=125;$gapUnit=TimingUnits $d 282 122
+    $ctx=@{Point=$null;ImagePoint=$null;Guard=$null;Result=$null;Children=@();Thumb=$null}
+    $countLabel=Add Label $d 'Repeat count' 14 350 135 24;$countNum=Num $d 150 346 1 100000 1
+    $childrenLabel=Add Label $d 'If image matches (optional actions)' 14 382 390 22
+    $childList=NewActionList $d 14 406 390 96
+    $childAdd=Btn $d '+ Add action' 14 508 148 {$v=EditStepDialog '' $false $d;if($v){$ctx.Children=@(ListLines $childList)+@($v);FillActionList $childList $ctx.Children;$childList.SelectedIndex=$childList.Items.Count-1;& $update}}
+    $childEdit=Btn $d 'Edit' 170 508 110 {$i=$childList.SelectedIndex;if($i -ge 0){$lines=@(ListLines $childList);$v=EditStepDialog $lines[$i] $false $d;if($v){$lines[$i]=$v;$ctx.Children=$lines;FillActionList $childList $lines;$childList.SelectedIndex=$i;& $update}}}
+    $childRemove=Btn $d 'Remove' 288 508 116 {$i=$childList.SelectedIndex;if($i -ge 0){$lines=@(ListLines $childList);$ctx.Children=@(for($j=0;$j -lt $lines.Count;$j++){if($j -ne $i){$lines[$j]}});FillActionList $childList $ctx.Children;& $update}}
+    $childList.Add_DoubleClick({$childEdit.PerformClick()});$childList.Add_Reordered({$ctx.Children=@(ListLines $childList)})
     $pointText=Add Label $d 'No point saved' 14 168 245 32
-    $pick=Btn $d 'Place circle' 270 162 135 {$q=PickPoint $d;if($q){$ctx.Point=$q;$pointText.Text="Point: $($q.X), $($q.Y)"}}
+    $updatePoint={
+        $pt=if($kindBox.SelectedIndex -eq 0){$ctx.ImagePoint}else{$ctx.Point}
+        $pointText.Text=if($pt){"Click: $($pt.X), $($pt.Y)"}else{'No click point saved'}
+        $pick.Text=if($pt){'Move circle'}else{'Place circle'}
+        $pick.Enabled=($kindBox.SelectedIndex -ne 0 -or $null -ne $ctx.ImagePoint)
+    }
+    $pick=Btn $d 'Place circle' 270 162 135 {
+        $isImage=$kindBox.SelectedIndex -eq 0;$initial=if($isImage){$ctx.ImagePoint}else{$ctx.Point}
+        $q=PickPoint $d $initial;if($q){if($isImage){$ctx.ImagePoint=$q}else{$ctx.Point=$q;$ctx.Thumb=$q.Thumb};& $updatePoint}
+    }
     $preview=Add PictureBox $d '' 14 205 115 75;$preview.SizeMode='Zoom'
     $imageLabel=Add Label $d 'No image captured' 140 205 265 25
     $matchLabel=Add Label $d 'Match %' 140 237 100 24;$matchNum=Num $d 245 233 60 100 90
     $showPreview={if($preview.Image){$preview.Image.Dispose();$preview.Image=$null};if($ctx.Guard -and (Test-Path -LiteralPath $ctx.Guard.Png)){$im=[Drawing.Image]::FromFile($ctx.Guard.Png);try{$preview.Image=New-Object Drawing.Bitmap($im)}finally{$im.Dispose()};$imageLabel.Text=if(ResolveImageRegion $ctx.Guard){'Image and screen location saved'}else{'Replace old capture once'}}else{$imageLabel.Text='No image captured'}}
-    $captureStep=Btn $d 'Capture / replace image' 140 265 265 {$q=CaptureActionImage $d;if($q){$ctx.Guard=$q;& $showPreview}}
+    $captureStep=Btn $d 'Capture / replace image' 140 265 265 {$q=CaptureActionImage $d;if($q){$ctx.Guard=$q;$ctx.ImagePoint=ImageClickPoint $q;& $showPreview;& $updatePoint}}
     $testStep=Btn $d 'Test image' 140 303 265 {
         if(!$ctx.Guard){$err.Text='Capture an image first.';return};$ctx.Guard.Threshold=[int]$matchNum.Value
-        $d.Hide();$f.Hide();try{Start-Sleep -Milliseconds 150;$q=MatchCondition $ctx.Guard;$err.Text=('Score {0:N1}% - {1}' -f $q.Similarity,$(if($q.Hit){'MATCH'}else{'NO MATCH'}))}catch{$err.Text=$_.Exception.Message}finally{$f.Show();$d.Show();$d.Activate()}
+        $hidden=@(HideEditorChain $d);$f.Hide();try{Start-Sleep -Milliseconds 150;$q=MatchCondition $ctx.Guard;$err.Text=('Score {0:N1}% - {1}' -f $q.Similarity,$(if($q.Dimmed){'DIMMED - SKIP'}elseif($q.Hit){'MATCH'}else{'NO MATCH'}))}catch{$err.Text=$_.Exception.Message}finally{$f.Show();RestoreEditorChain $hidden}
     }
-    $err=Add Label $d '' 14 340 390 30;$err.ForeColor='#ffb454'
-    $save=Btn $d 'Save action' 14 372 190 {
+    $err=Add Label $d '' 14 550 390 42;$err.ForeColor='#ffb454'
+    $save=Btn $d 'Save action' 14 608 190 {
         try{
-            $k=$kindBox.SelectedIndex;$ms=[int]$duration.Value;$g=[int]$gap.Value
-            if($k -eq 0){if(!$ctx.Guard){throw 'Capture an image first.'};$guard=ResolveImageRegion $ctx.Guard;if(!$guard){throw 'Replace the old capture once.'};$guard.Threshold=[int]$matchNum.Value;$encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($guard|ConvertTo-Json -Compress)));$line="Guard $encoded ClickMatch $ms"}
+            $k=$kindBox.SelectedIndex
+            $ms=TimingMs $duration $durationUnit 1;$g=if($k -eq 7){0}else{TimingMs $gap $gapUnit}
+            if($k -eq 0){if(!$ctx.Guard){throw 'Capture an image first.'};$guard=ResolveImageRegion $ctx.Guard;if(!$guard){throw 'Replace the old capture once.'};$guard.Threshold=[int]$matchNum.Value;if($ctx.ImagePoint){$guard|Add-Member -NotePropertyMembers @{ClickX=[int]$ctx.ImagePoint.X;ClickY=[int]$ctx.ImagePoint.Y} -Force};$encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($guard|ConvertTo-Json -Compress)));$line="Guard $encoded ClickMatch $ms";if($ctx.Children.Count){$line='Group '+(EncodeAction @{Guard=$guard;Children=@($ctx.Children);DefaultMs=$ms;DefaultGap=$g;DefaultCount=[int]$countNum.Value});[void](ParseStep $line);$ctx.Result=$line;$d.DialogResult='OK';$d.Close();return}}
             elseif($k -ge 1 -and $k -le 4){if(!$ctx.Point){throw 'Place a circle first.'};$word=@('','ClickScreen','DoubleClickScreen','RightClickScreen','HoldClickScreen')[$k];$line="$word $($ctx.Point.X) $($ctx.Point.Y) $ms"}
             elseif($k -in @(5,6)){$line="$($keyBox.Text) $ms"}else{$line="Wait $ms";$g=0}
-            $line="Gap $g $line";[void](ParseStep $line);$ctx.Result=$line;$d.DialogResult='OK';$d.Close()
+            $line="Gap $g $line";if($k -ne 7){$line="Repeat $([int]$countNum.Value) $line"};if($k -in @(1,2,3,4) -and $ctx.Thumb){$line='Thumb '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$ctx.Thumb))+' '+$line};[void](ParseStep $line);$ctx.Result=$line;$d.DialogResult='OK';$d.Close()
         }catch{$err.Text=$_.Exception.Message}
-    };$save.BackColor='#2e8b57';$cancel=Btn $d 'Cancel' 214 372 190 {$d.DialogResult='Cancel';$d.Close()};$d.CancelButton=$cancel
+    };$save.BackColor='#2e8b57';$cancel=Btn $d 'Cancel' 214 608 190 {$d.DialogResult='Cancel';$d.Close()};$d.CancelButton=$cancel
     $update={
         $k=$kindBox.SelectedIndex;$keyLabel.Visible=$keyBox.Visible=($k -in @(5,6))
-        $pointText.Visible=$pick.Visible=($k -ge 1 -and $k -le 4)
+        $pointText.Visible=$pick.Visible=($k -ge 0 -and $k -le 4);& $updatePoint
         foreach($c in @($preview,$imageLabel,$matchLabel,$matchNum,$captureStep,$testStep)){$c.Visible=($k -eq 0)}
-        $durationLabel.Text=if($k -eq 7){'Wait duration (ms)'}elseif($k -in @(5,6)){'Key duration (ms)'}else{'Click duration (ms)'}
-        $gapLabel.Visible=$gap.Visible=($k -ne 7)
+        $showChildren=($k -eq 0 -and $allowGroup);foreach($ctrl in @($childrenLabel,$childList,$childAdd,$childEdit,$childRemove)){$ctrl.Visible=$showChildren};if($showChildren){$d.ClientSize=[Drawing.Size]::new(420,650);$err.Top=550;$save.Top=$cancel.Top=608}else{$d.ClientSize=[Drawing.Size]::new(420,490);$err.Top=392;$save.Top=$cancel.Top=446};$countLabel.Visible=$countNum.Visible=($k -ne 7);$durationLabel.Visible=$duration.Visible=$durationUnit.Visible=$true
+        $defaultClick=($k -ne 0 -or !$ctx.Children.Count);$duration.Enabled=$durationUnit.Enabled=$gap.Enabled=$gapUnit.Enabled=$countNum.Enabled=$defaultClick;$pick.Enabled=$pick.Enabled -and $defaultClick
+        $durationLabel.Text=if($k -eq 7){'Wait duration'}elseif($k -in @(5,6)){'Key duration'}else{'Click duration'}
+        $gapLabel.Visible=$gap.Visible=$gapUnit.Visible=($k -ne 7)
     }
     $kindBox.Add_SelectedIndexChanged($update);$kindBox.SelectedIndex=0
-    if($existing){try{$a=ParseStep $existing;$duration.Value=$a.Ms;$gap.Value=$a.Gap
+    if($existing){try{$a=ParseStep $existing;$duration.Value=$a.Ms;$gap.Value=$a.Gap;$countNum.Value=$a.Count
         $kindBox.SelectedIndex=if($a.Guard){0}else{switch($a.Kind){'key'{if($a.Ms -le 150){5}else{6}}'click'{1}'doubleclick'{2}'rightclick'{3}'holdclick'{4}'wait'{7}}}
         if($a.Kind -eq 'key'){if(!$keyBox.Items.Contains($a.Key)){[void]$keyBox.Items.Add($a.Key)};$keyBox.SelectedItem=$a.Key}
-        if($a.Location -eq 'screen'){$ctx.Point=[pscustomobject]@{X=$a.X;Y=$a.Y;Screen=$true};$pointText.Text="Point: $($a.X), $($a.Y)"}
-        if($a.Guard){$ctx.Guard=$a.Guard;$matchNum.Value=$a.Guard.Threshold;& $showPreview}
+        if($a.Location -eq 'screen'){$ctx.Point=[pscustomobject]@{X=$a.X;Y=$a.Y;Screen=$true};$ctx.Thumb=$a.Thumb;$pointText.Text="Point: $($a.X), $($a.Y)"}
+        if($a.Guard){$ctx.Guard=$a.Guard;$ctx.ImagePoint=ImageClickPoint $a.Guard;$matchNum.Value=$a.Guard.Threshold;& $showPreview};if($a.Kind -eq 'group'){$ctx.Children=@($a.Children);$duration.Value=$a.DefaultMs;$gap.Value=$a.DefaultGap;$countNum.Value=$a.DefaultCount;FillActionList $childList $ctx.Children}
     }catch{$err.Text='Old action needs editing.'}}
-    & $update;$script:editorOpen=$true;try{[void]$d.ShowDialog($f);return $ctx.Result}finally{$script:editorOpen=$false;if($preview.Image){$preview.Image.Dispose()};$d.Dispose()}
+    & $update;$script:editorOpen=$true;SyncClickMarkers;try{$d.TopMost=$f.TopMost;[Ui]::Window($d);[void]$d.ShowDialog($owner);return $ctx.Result}finally{$script:editorOpen=$previousEditor;if($preview.Image){$preview.Image.Dispose()};$d.Dispose();SyncClickMarkers}
 }
 # Macro page. One library, one sequence, one set of run controls.
-Add Label $p2 'MY MACROS' 10 10 520 23|Out-Null
+Add Label $p2 'My macros' 10 10 520 23|Out-Null
 $macroPick=Add ComboBox $p2 '' 10 36 294 28;$macroPick.DropDownStyle='DropDownList'
-$newMacro=Btn $p2 'New' 310 32 70 { $n=[Microsoft.VisualBasic.Interaction]::InputBox('Name for this macro:','New macro','New macro');if(!$n.Trim()){return};[void]$script:macros.Add((MacroRecord $n.Trim()));ReloadMacroList ($script:macros.Count-1);SaveMacros }
-$copyMacro=Btn $p2 'Copy' 384 32 70 { $m=CurrentMacro;if(!$m){return};$n=[Microsoft.VisualBasic.Interaction]::InputBox('Name for the copy:','Copy macro',($m.Name+' copy'));if(!$n.Trim()){return};$copy=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$copy.Name=$n.Trim();[void]$script:macros.Add($copy);ReloadMacroList ($script:macros.Count-1);SaveMacros }
-$renameMacro=Btn $p2 'Rename' 458 32 72 {$m=CurrentMacro;if(!$m){return};$n=[Microsoft.VisualBasic.Interaction]::InputBox('New name:','Rename macro',$m.Name);if($n.Trim()){$i=$macroPick.SelectedIndex;$m.Name=$n.Trim();ReloadMacroList $i;SaveMacros}}
-$deleteMacro=Btn $p2 'Delete macro' 10 72 126 {$i=$macroPick.SelectedIndex;if($i -ge 0 -and [Windows.Forms.MessageBox]::Show('Delete this saved macro?','Confirm','YesNo') -eq 'Yes'){$script:macros.RemoveAt($i);ReloadMacroList ($i-1);SaveMacros}}
-Add Label $p2 'Repeat after each pass' 10 118 180 24|Out-Null;$repeatNum=Num $p2 194 114 0.1 86400000 15 1;$repeatUnit=UnitBox $p2 290 114 @('seconds','minutes','hours','milliseconds');$repeatUnit.SelectedIndex=1
-Add Label $p2 'Action list' 10 156 520 24|Out-Null
-$stepList=Add ListBox $p2 '' 10 184 520 206;$stepList.Font=New-Object Drawing.Font('Segoe UI',10)
-$addStep=Btn $p2 '+ Action' 10 398 90 {$line=EditStepDialog;if($line){$l=@(CurrentSteps);$l+=@($line);WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$l.Count-1}}
-$editStep=Btn $p2 'Edit' 104 398 78 {$i=$stepList.SelectedIndex;$l=@(CurrentSteps);if($i -ge 0){$line=EditStepDialog $l[$i];if($line){$l[$i]=$line;WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$i}}}
-$copyStep=Btn $p2 'Copy' 186 398 78 {$i=$stepList.SelectedIndex;$l=New-Object Collections.ArrayList;foreach($s in @(CurrentSteps)){[void]$l.Add($s)};if($i -ge 0){$l.Insert($i+1,$l[$i]);WriteSteps @($l.ToArray());RefreshSteps;$stepList.SelectedIndex=$i+1}}
-$removeStep=Btn $p2 'Remove' 268 398 94 {$i=$stepList.SelectedIndex;$l=New-Object Collections.ArrayList;foreach($s in @(CurrentSteps)){[void]$l.Add($s)};if($i -ge 0){$l.RemoveAt($i);WriteSteps @($l.ToArray());RefreshSteps;if($l.Count){$stepList.SelectedIndex=[Math]::Min($i,$l.Count-1)}}}
-$upStep=Btn $p2 'Up' 366 398 78 {$i=$stepList.SelectedIndex;$l=@(CurrentSteps);if($i -gt 0){$s=$l[$i-1];$l[$i-1]=$l[$i];$l[$i]=$s;WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$i-1}}
-$downStep=Btn $p2 'Down' 448 398 82 {$i=$stepList.SelectedIndex;$l=@(CurrentSteps);if($i -ge 0 -and $i -lt $l.Count-1){$s=$l[$i+1];$l[$i+1]=$l[$i];$l[$i]=$s;WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$i+1}}
-$runOnce=Btn $p2 'Run once' 10 444 160 {StartMacro $true};$runMacro=Btn $p2 'Start repeating (F6)' 176 444 220 {StartMacro $false};$runMacro.BackColor='#2e8b57';$stopMacro=Btn $p2 'Stop (F8)' 402 444 128 {Stop1};$stopMacro.BackColor='#86434a';$stopMacro.Enabled=$false
-$macroStatus=Add Label $p2 'Saved automatically. Use Run once to test.' 10 486 520 48;$macroStatus.ForeColor='#9ad1ff'
+$newMacro=Btn $p2 'New' 310 32 70 { $n=(PanelInput 'Name for this macro:' 'New macro' 'New macro');if(!$n.Trim()){return};[void]$script:macros.Add((MacroRecord $n.Trim()));ReloadMacroList ($script:macros.Count-1);SaveMacros }
+$copyMacro=Btn $p2 'Copy' 384 32 70 { $m=CurrentMacro;if(!$m){return};$n=(PanelInput 'Name for the copy:' 'Copy macro' ($m.Name+' copy'));if(!$n.Trim()){return};$copy=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$copy.Name=$n.Trim();[void]$script:macros.Add($copy);ReloadMacroList ($script:macros.Count-1);SaveMacros }
+$renameMacro=Btn $p2 'Rename' 458 32 72 {$m=CurrentMacro;if(!$m){return};$n=(PanelInput 'New name:' 'Rename macro' $m.Name);if($n.Trim()){$i=$macroPick.SelectedIndex;$m.Name=$n.Trim();ReloadMacroList $i;SaveMacros}}
+$deleteMacro=Btn $p2 'Delete macro' 10 72 126 {$i=$macroPick.SelectedIndex;if($i -ge 0 -and (PanelMessage 'Delete this saved macro?' 'Confirm' 'YesNo') -eq 'Yes'){$script:macros.RemoveAt($i);ReloadMacroList ($i-1);SaveMacros}}
+Add Label $p2 'Wait between passes' 10 118 180 24|Out-Null;$repeatNum=Num $p2 194 114 0 86400000 1000 9;$repeatUnit=UnitBox $p2 290 114 @('seconds','minutes','hours','milliseconds');$repeatUnit.SelectedIndex=3
+$exportMacro=Btn $p2 'Export' 142 72 120 {ExportMacroConfig}
+$importMacro=Btn $p2 'Import' 268 72 120 {ImportMacroConfig}
+$infiniteCycles=Add CheckBox $p2 'Repeat forever' 10 146 150 24;$infiniteCycles.Checked=$true
+Add Label $p2 'Stop after' 178 148 90 24|Out-Null;$cycleLimit=Num $p2 270 144 1 1000000 10
+Add Label $p2 'Actions  (Ctrl/Shift+click picks several, drag to move, Del removes)' 10 176 520 24|Out-Null
+$stepList=NewActionList $p2 10 202 520 240;$stepList.SelectionMode='MultiExtended'
+$addStep=Btn $p2 '+ Action' 10 450 90 {$line=EditStepDialog;if($line){$l=@(CurrentSteps);$l+=@($line);WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$l.Count-1}}
+$editStep=Btn $p2 'Edit' 104 450 78 {$picked=@($stepList.SelectedIndices);if($picked.Count -gt 1){SetMacroStatus 'Select just one action to edit.';return};$l=@(CurrentSteps);if($picked.Count){$i=$picked[0];$kind='';try{$kind=(ParseStep $l[$i]).Kind}catch{};if($kind -eq 'recording'){EditRecording $i;return};$line=EditStepDialog $l[$i];if($line){$l[$i]=$line;WriteSteps $l;RefreshSteps;$stepList.SelectedIndex=$i}}}
+$copyStep=Btn $p2 'Copy' 186 450 78 {
+    $picked=@($stepList.SelectedIndices);if(!$picked.Count){return};$all=@(CurrentSteps);$end=$picked[-1]
+    $copies=@(foreach($i in $picked){$all[$i]})
+    $result=New-Object Collections.ArrayList;for($j=0;$j -lt $all.Count;$j++){[void]$result.Add($all[$j]);if($j -eq $end){foreach($c in $copies){[void]$result.Add($c)}}}
+    WriteSteps @($result.ToArray());RefreshSteps;for($j=1;$j -le $copies.Count;$j++){$stepList.SetSelected($end+$j,$true)}
+}
+$removeStep=Btn $p2 'Remove' 268 450 94 {
+    $picked=@($stepList.SelectedIndices);if(!$picked.Count){return};$all=@(CurrentSteps)
+    $kept=@(for($j=0;$j -lt $all.Count;$j++){if($picked -notcontains $j){$all[$j]}})
+    WriteSteps $kept;RefreshSteps;if($kept.Count){$stepList.SelectedIndex=[Math]::Min($picked[0],$kept.Count-1)}
+    SetMacroStatus "Removed $($picked.Count) action(s). Ctrl+Z brings them back."
+}
+$recordBtn=Btn $p2 'Record' 372 450 158 {StartRecording}
+$script:recorder=$null;$script:recordBar=$null;$script:recordLabel=$null
+function ConvertRecording($captured){
+    $items=@($captured|Where-Object {!$_.Drag})
+    for($i=0;$i -lt $items.Count;$i++){
+        $item=$items[$i];$ms=[int][Math]::Max(50,[Math]::Min(86400000,$item.Up-$item.Down));$gap=500
+        if($i+1 -lt $items.Count){$following=$items[$i+1];$lead=if($following.Mouse){250}else{0};$gap=[int][Math]::Max(0,[Math]::Min(86400000,$following.Down-$item.Up-$lead))}
+        if($item.Mouse){$kind=if($item.Right){'rightclick'}elseif($ms -ge 350){'holdclick'}else{'click'}
+            PointLine ([pscustomobject]@{Kind=$kind;Count=1;Gap=$gap;X=$item.X;Y=$item.Y;Ms=$ms}) $item.Thumb
+        }else{"Gap $gap $($item.Key) $ms"}
+    }
+}
+function RecordingLine($a){"Repeat $($a.Count) Gap $($a.Gap) Rec $(EncodeAction @{Name=[string]$a.Name;Events=@($a.Events)})"}
+function GroupRecording($captured){
+    $start=$captured[0].Down
+    $events=@(foreach($item in $captured){
+        $down=[long]($item.Down-$start)+150
+        @{M=[bool]$item.Mouse;R=[bool]$item.Right;K=[string]$item.Key;X=[int]$item.X;Y=[int]$item.Y;D=$down;U=$down+[long][Math]::Max(50,$item.Up-$item.Down);T=[string]$item.Thumb}
+    })
+    RecordingLine @{Count=1;Gap=500;Name='Recording';Events=$events}
+}
+function SplitRecording($a){
+    $captured=@(foreach($ev in $a.Events){[pscustomobject]@{Mouse=[bool]$ev.M;Right=[bool]$ev.R;Key=$ev.K;X=$ev.X;Y=$ev.Y;Thumb=$ev.T;Down=$ev.D;Up=$ev.U;Drag=$false}})
+    $lines=@(ConvertRecording $captured);$lines[-1]=$lines[-1] -replace 'Gap \d+',"Gap $($a.Gap)"
+    for($n=0;$n -lt $a.Count;$n++){$lines}
+}
+# Plays a recording on its own clock, so hold lengths, pauses and keys held together are kept.
+function NewTimeline($a){
+    $ops=@();$id=0;$end=0
+    foreach($ev in $a.Events){
+        $ops+=[pscustomobject]@{At=[long]$ev.D;Order=1;Down=$true;Id=$id;Ev=$ev}
+        $ops+=[pscustomobject]@{At=[long]$ev.U;Order=0;Down=$false;Id=$id;Ev=$ev};$id++
+        if($ev.U -gt $end){$end=$ev.U}
+    }
+    @{Ops=@($ops|Sort-Object At,Order,Id);Index=0;End=$end;Held=@{};Glide=$null;Aimed=-1;Watch=[Diagnostics.Stopwatch]::StartNew()}
+}
+function RunTimeline {
+    $take=$script:timeline;$now=$take.Watch.Elapsed.TotalMilliseconds
+    if($take.Index -ge $take.Ops.Count){
+        if($now -lt $take.End){return}
+        ReleaseHeld;$script:timeline=$null;$script:markerInputHidden=$false;SyncClickMarkers;$script:phase='Step';$script:due=(Get-Date).AddMilliseconds($script:actionGap);return
+    }
+    $op=$take.Ops[$take.Index];$ev=$op.Ev
+    if($op.Down -and $ev.M -and $take.Aimed -ne $take.Index -and ($op.At-$now) -le 300){
+        $from=[Windows.Forms.Cursor]::Position;$take.Aimed=$take.Index
+        $take.Glide=@{X=$from.X;Y=$from.Y;DX=[int]$ev.X-$from.X;DY=[int]$ev.Y-$from.Y;Start=$now;Stop=[Math]::Max($now+1,$op.At-40)}
+    }
+    if($take.Glide){
+        $path=$take.Glide;$part=[Math]::Min(1.0,($now-$path.Start)/($path.Stop-$path.Start));$ease=$part*$part*(3-2*$part)
+        [W]::MovePointer([int][Math]::Round($path.X+$path.DX*$ease),[int][Math]::Round($path.Y+$path.DY*$ease))
+        if($part -ge 1){$take.Glide=$null}
+    }
+    if($now -lt $op.At){return}
+    $take.Glide=$null;$take.Index++
+    if(!$op.Down){if($take.Held.ContainsKey($op.Id)){SendRelease $take.Held[$op.Id];$take.Held.Remove($op.Id)};return}
+    if($ev.M){
+        if($script:controlBar -and $script:controlBar.Visible -and $script:controlBar.Bounds.Contains([int]$ev.X,[int]$ev.Y)){$script:lastIssue='A recorded click was under the floating bar and was skipped.';return}
+        [W]::MovePointer([int]$ev.X,[int]$ev.Y)
+        $press=if($ev.R){8}else{2};$take.Held[$op.Id]=@{Kind='mouse';Up=$(if($ev.R){16}else{4})}
+        [W]::mouse_event([uint32]$press,0,0,0,[UIntPtr]::Zero)
+    }else{
+        $vk=KeyOf $ev.K;$scan=[W]::MapVirtualKey([uint32]$vk,0);$flags=if($vk -in @(33,34,35,36,37,38,39,40,45,46)){1}else{0}
+        $take.Held[$op.Id]=@{Kind='key';VK=$vk;Scan=$scan;Flags=$flags}
+        [W]::keybd_event([byte]$vk,[byte]$scan,[uint32]$flags,[UIntPtr]::Zero)
+    }
+}
+function EditRecording([int]$index){
+    $all=@(CurrentSteps);$a=ParseStep $all[$index];$oldEditor=$script:editorOpen;$script:editorOpen=$true;SyncClickMarkers
+    $box=New-Object Windows.Forms.Form
+    try{
+        $box.Text='Edit recording';$box.ClientSize='420,268';$box.StartPosition='CenterParent';$box.FormBorderStyle='FixedDialog';$box.MaximizeBox=$false;$box.MinimizeBox=$false;$box.ShowInTaskbar=$false;$box.TopMost=$f.TopMost;$box.Font=$f.Font
+        $null=Add Label $box 'Name' 14 18 130 24;$name=Add TextBox $box $a.Name 150 14 256 28;$name.MaxLength=60
+        $null=Add Label $box 'Repeat times' 14 56 130 24;$times=Num $box 150 52 1 1000 ([Math]::Min(1000,$a.Count))
+        $null=Add Label $box 'Wait after (ms)' 14 94 130 24;$after=Num $box 150 90 0 86400000 $a.Gap
+        $null=Add Label $box 'Split it to edit single clicks or keys. Keys held together then play one at a time.' 14 128 392 40
+        $split=Btn $box 'Split into separate actions' 14 172 392 {};$split.DialogResult='Yes'
+        $ok=Btn $box 'Save' 14 220 190 {};$ok.DialogResult='OK';$ok.BackColor='#2e8b57';$no=Btn $box 'Cancel' 216 220 190 {};$no.DialogResult='Cancel'
+        $box.AcceptButton=$ok;$box.CancelButton=$no;[Ui]::Window($box)
+        $answer=$box.ShowDialog($f);if($answer -eq 'Cancel'){return}
+        $a.Name=if($name.Text.Trim()){$name.Text.Trim()}else{'Recording'};$a.Count=[int]$times.Value;$a.Gap=[int]$after.Value
+        $new=if($answer -eq 'Yes'){@(SplitRecording $a)}else{@(RecordingLine $a)}
+        $result=@(for($j=0;$j -lt $all.Count;$j++){if($j -eq $index){$new}else{$all[$j]}})
+        if($result.Count -gt 5000){throw 'Too many actions. Lower Repeat times before splitting.'}
+        WriteSteps $result;RefreshSteps;for($j=0;$j -lt $new.Count;$j++){$stepList.SetSelected($index+$j,$true)}
+    }catch{PanelError $_.Exception.Message}finally{$box.Dispose();$script:editorOpen=$oldEditor;SyncClickMarkers}
+}
+$script:timeline=$null
+function StartRecording {
+    if($script:on -or $script:editorOpen){return}
+    if(!(CurrentMacro)){SetMacroStatus 'Create or choose a macro first.';return}
+    $script:editorOpen=$true;SyncClickMarkers
+    try{
+        if(!$script:recordBar){
+            $bar=New-Object FloatingControls;$bar.Text='Recording';$bar.ClientSize='286,70';$bar.FormBorderStyle='FixedToolWindow';$bar.ControlBox=$false;$bar.StartPosition='Manual';$bar.ShowInTaskbar=$false;$bar.TopMost=$true;$bar.Font=$f.Font
+            $script:recordLabel=Add Label $bar '' 8 4 270 24
+            $stopButton=Btn $bar 'Stop recording (F8)' 8 30 270 {StopRecording};$stopButton.BackColor='#86434a'
+            [Ui]::Window($bar);$script:recordBar=$bar
+        }
+        $script:recordLabel.Text='Recording: 0 actions';$script:recordBar.Location=$f.Location
+        $f.Hide();$script:recordBar.Show()
+        $script:recorder=[InputRecorder]::new("$data\snips",$script:recordBar);$script:recorder.Start()
+    }catch{$script:recorder=$null;$script:editorOpen=$false;RestoreDashboard;PanelError ('Could not start recording: '+$_.Exception.Message)}
+}
+function StopRecording {
+    $rec=$script:recorder;if(!$rec){return};$script:recorder=$null;$message=''
+    try{
+        $rec.Stop();$drags=@($rec.Events|Where-Object {$_.Drag}).Count
+        $captured=@($rec.Events|Where-Object {!$_.Drag})
+        $new=@(if($captured.Count -gt 1){GroupRecording $captured}elseif($captured.Count){ConvertRecording $captured});foreach($line in $new){[void](ParseStep $line)}
+        if($new.Count){WriteSteps (@(CurrentSteps)+$new)}
+        $message=if($new.Count){"Recorded $($captured.Count) inputs as one action. Edit renames or splits it."}else{'Nothing was recorded.'}
+        if($drags){$message+=" $drags drag(s) skipped."}
+    }catch{$message='Recording failed: '+$_.Exception.Message}
+    finally{$rec.Dispose();$script:recordBar.Hide();$script:editorOpen=$false;RestoreDashboard;RefreshSteps;SyncClickMarkers;SetMacroStatus $message}
+}
+$markerTimer=New-Object Windows.Forms.Timer;$markerTimer.Interval=350
+$markerTimer.Add_Tick({if($stepList.Dragging){return};$markerTimer.Stop();RebuildClickMarkers})
+$stepList.Add_Reordered({if(!$script:on){WriteSteps @(ListLines $stepList);$markerTimer.Stop();$markerTimer.Start()}})
+$runOnce=Btn $p2 'Run once' 10 496 160 {StartMacro $true};$runMacro=Btn $p2 'Start repeating (F6)' 176 496 220 {if($script:paused){ResumeMacro}else{StartMacro $false}};$runMacro.BackColor='#2e8b57';$stopMacro=Btn $p2 'Stop (F8)' 402 496 128 {Stop1};$stopMacro.BackColor='#86434a';$stopMacro.Enabled=$false
+$macroStatus=Add Label $p2 'Saved automatically. Use Run once to test.' 10 534 520 32;$macroStatus.ForeColor='#9ad1ff'
 $macroPick.Add_SelectedIndexChanged({if(!$script:editing -and !$script:on){UpdateMacroEditor;SaveMacros}})
 $repeatNum.Add_ValueChanged({EditSetting});$repeatUnit.Add_SelectedIndexChanged({EditSetting})
-$stepPreview=Add PictureBox $p2 '' 435 484 95 55;$stepPreview.SizeMode='Zoom';$macroStatus.Width=420
-$stepList.Add_SelectedIndexChanged({if($stepPreview.Image){$stepPreview.Image.Dispose();$stepPreview.Image=$null};$i=$stepList.SelectedIndex;$lines=@(CurrentSteps);if($i -ge 0 -and $i -lt $lines.Count){try{$q=ParseStep $lines[$i];if($q.Guard -and (Test-Path -LiteralPath $q.Guard.Png)){$im=[Drawing.Image]::FromFile($q.Guard.Png);try{$stepPreview.Image=New-Object Drawing.Bitmap($im)}finally{$im.Dispose()}}}catch{}}})
+$infiniteCycles.Add_CheckedChanged({EditSetting});$cycleLimit.Add_ValueChanged({EditSetting})
 $stepList.Add_DoubleClick({if($editStep.Enabled){$editStep.PerformClick()}})
+$stepList.Add_KeyDown({param($sender,$e)
+    $hit=$true
+    if($e.KeyCode -eq 'Delete'){$removeStep.PerformClick()}
+    elseif($e.KeyCode -eq 'Return'){$editStep.PerformClick()}
+    elseif($e.Control -and $e.KeyCode -eq 'D'){$copyStep.PerformClick()}
+    elseif($e.Control -and $e.KeyCode -eq 'Z'){UndoSteps}
+    elseif($e.Control -and $e.KeyCode -eq 'A'){$stepList.SelectAll()}
+    elseif($e.Control -and $e.KeyCode -eq 'Up'){$stepList.MoveBy(-1)}
+    elseif($e.Control -and $e.KeyCode -eq 'Down'){$stepList.MoveBy(1)}
+    else{$hit=$false}
+    if($hit){$e.Handled=$true;$e.SuppressKeyPress=$true}
+})
+$layoutBtn=Btn $p2 'Edit Layout' 398 72 132 {EditMacroLayout}
+$tip=New-Object Windows.Forms.ToolTip
+$tip.SetToolTip($recordBtn,'Record your clicks and keys into this macro. F8 stops.')
+$tip.SetToolTip($runOnce,'Play the action list one time. Good for testing.')
+$tip.SetToolTip($copyStep,'Duplicate the selected action (Ctrl+D)')
+$tip.SetToolTip($removeStep,'Remove the selected action (Del). Ctrl+Z brings it back.')
+$tip.SetToolTip($layoutBtn,'Move and resize every click and image area at once')
+$tip.SetToolTip($exportMacro,'Save this macro as a ZIP you can share')
 
-# ---- Standalone auto clicker
-$script:clickPoints=New-Object Collections.ArrayList
+# ---- Shared macro markers and legacy clicker migration
 $script:clickMarkers=New-Object Collections.ArrayList
-$script:runningClicker=$false
+$script:markerInputHidden=$false
 function ClearClickMarkers {
     foreach($marker in $script:clickMarkers){$marker.Dispose()}
     $script:clickMarkers.Clear()
 }
 function SyncClickMarkers {
-    $show=$f.Visible -and !$script:editorOpen -and (($script:on -and $script:runningClicker) -or (!$script:on -and $tabs.SelectedTab -eq $pc))
+    $show=(!$script:on -and $f.Visible -and !$script:editorOpen -and !$script:markerInputHidden -and $tabs.SelectedTab -eq $p2)
     foreach($marker in $script:clickMarkers){if($show){if(!$marker.Visible){$marker.Show()}}else{$marker.Hide()}}
 }
+function MarkerLines($lines){foreach($line in @($lines)){try{$a=ParseStep $line;if($a.Kind -eq 'group'){MarkerLines $a.Children}else{$line}}catch{$line}}}
 function RebuildClickMarkers {
     ClearClickMarkers
     $i=0
-    foreach($pt in $script:clickPoints){$i++;if($pt.Screen){[void]$script:clickMarkers.Add([ClickMarker]::new($i,[int]$pt.X,[int]$pt.Y))}}
+    foreach($line in @(MarkerLines @(CurrentSteps))){$i++;try{
+        $a=ParseStep $line;$pt=$null
+        if($a.Kind -in @('click','doubleclick','rightclick','holdclick')){
+            if($a.Guard){$pt=ImageClickPoint $a.Guard}elseif($a.Location -eq 'screen'){$pt=$a}
+        }
+        if($pt){[void]$script:clickMarkers.Add([ClickMarker]::new($i,[int]$pt.X,[int]$pt.Y))}
+    }catch{}}
     SyncClickMarkers
 }
+$pinConfig=Join-Path $data 'pin-v35.json'
 $clickConfig=Join-Path $data 'clicker-v28.json'
-$script:loadingClickTiming=$false
-$script:clickTimingReady=$false
-Add Label $pc 'AUTO CLICKER - saved points' 10 12 520 26|Out-Null
-$clickHoldLabel=Add Label $pc 'Click duration (ms)' 10 48 220 24;$clickHold=Num $pc 240 44 1 60000 10
-$clickGapLabel=Add Label $pc 'Wait after click (ms)' 10 82 220 24;$clickGap=Num $pc 240 78 0 86400000 10
-Add Label $pc 'Delay after pass (ms)' 10 116 220 24|Out-Null;$clickDelay=Num $pc 240 112 0 86400000 500
-$clickList=Add ListBox $pc '' 10 150 520 210
-function SaveClicker {try{[IO.File]::WriteAllText($clickConfig,([pscustomobject]@{Points=@($script:clickPoints.ToArray());Delay=[int]$clickDelay.Value;Hold=10;Gap=10;TopMost=$pin.Checked}|ConvertTo-Json -Depth 5))}catch{SetMacroStatus $_.Exception.Message}}
-function ClickPointText($pt,[int]$i){
-    $label=if($pt.Screen){"X: $($pt.X), Y: $($pt.Y)"}else{'Old point - move once'}
-    "$($i+1). $label | $($pt.Hold) ms click | $($pt.Gap) ms wait"
-}
-function SetClickTimingUi{
-    $script:loadingClickTiming=$true
+function SavePin {try{[IO.File]::WriteAllText($pinConfig,([pscustomobject]@{TopMost=$pin.Checked}|ConvertTo-Json -Compress))}catch{SetMacroStatus $_.Exception.Message}}
+function ImportClicker {
+    if($script:clickerImported -or !$script:macroWritable){return}
+    $source=$clickConfig;if(!(Test-Path $source)){$source=Join-Path $data 'clicker-v25.json'}
+    if(!(Test-Path $source)){$script:clickerImported=$true;return}
     try{
-        $i=$clickList.SelectedIndex;$valid=$i -ge 0 -and $i -lt $script:clickPoints.Count
-        $clickHold.Enabled=$clickGap.Enabled=($valid -and !$script:on)
-        $clickHoldLabel.Text=if($valid){"Point $($i+1): click (ms)"}else{'Select point: click (ms)'}
-        $clickGapLabel.Text=if($valid){"Point $($i+1): wait (ms)"}else{'Select point: wait (ms)'}
-        if($valid){$pt=$script:clickPoints[$i];$clickHold.Value=[int]$pt.Hold;$clickGap.Value=[int]$pt.Gap}
-    }finally{$script:loadingClickTiming=$false}
+        $db=Get-Content -LiteralPath $source -Raw|ConvertFrom-Json -ErrorAction Stop
+        $defaultHold=1000;$defaultGap=1000
+        if($db.PSObject.Properties['Hold']){$defaultHold=[int]$db.Hold};if($db.PSObject.Properties['Gap']){$defaultGap=[int]$db.Gap}
+        $ci=[Globalization.CultureInfo]::InvariantCulture
+        $lines=@(foreach($pt in @($db.Points)){if(!$pt){continue}
+            $h=$defaultHold;$g=$defaultGap;if($pt.PSObject.Properties['Hold']){$h=[int]$pt.Hold};if($pt.PSObject.Properties['Gap']){$g=[int]$pt.Gap}
+            $h=[Math]::Max(1,[Math]::Min(86400000,$h));$g=[Math]::Max(0,[Math]::Min(86400000,$g))
+            $word=if($pt.Screen){'ClickScreen'}else{'ClickPoint'}
+            $x=([double]$pt.X).ToString('R',$ci);$y=([double]$pt.Y).ToString('R',$ci)
+            "Gap $g $word $x $y $h"
+        })
+        if($lines.Count){$name='Auto Clicker (imported)';$n=2;while(@($script:macros|Where-Object {$_.Name -eq $name}).Count){$name="Auto Clicker (imported $n)";$n++}
+            $delay=1000;if($db.PSObject.Properties['Delay']){$delay=[Math]::Max(0,[Math]::Min(86400000,[double]$db.Delay))}
+            [void]$script:macros.Add((MacroRecord $name $delay 3 $true $lines))
+        }
+        $script:clickerImported=$true
+    }catch{SetMacroStatus ('Could not import old click points: '+$_.Exception.Message)}
 }
-function SavePointTiming{
-    if(!$script:clickTimingReady -or $script:loadingClickTiming -or $script:on){return}
-    $i=$clickList.SelectedIndex;if($i -lt 0 -or $i -ge $script:clickPoints.Count){return}
-    $pt=$script:clickPoints[$i];$pt.Hold=[int]$clickHold.Value;$pt.Gap=[int]$clickGap.Value
-    $script:loadingClickTiming=$true
-    try{$clickList.Items[$i]=ClickPointText $pt $i;$clickList.SelectedIndex=$i}finally{$script:loadingClickTiming=$false}
-    SaveClicker
-}
-function RefreshClicker([int]$selection=-1){
-    $script:loadingClickTiming=$true
-    try{$clickList.Items.Clear();for($i=0;$i -lt $script:clickPoints.Count;$i++){[void]$clickList.Items.Add((ClickPointText $script:clickPoints[$i] $i))}
-        if($script:clickPoints.Count){$clickList.SelectedIndex=[Math]::Max(0,[Math]::Min($selection,$script:clickPoints.Count-1))}
-    }finally{$script:loadingClickTiming=$false}
-    SetClickTimingUi;RebuildClickMarkers
+function CapturePointThumb([int]$x,[int]$y){
+    try{$v=[Windows.Forms.SystemInformation]::VirtualScreen;if(!$v.Contains($x,$y)){return};$r=[Drawing.Rectangle]::Intersect($v,[Drawing.Rectangle]::new($x-48,$y-32,96,64));$png=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$r.X,$r.Y,$r.Width,$r.Height);return $png}catch{return}
 }
 function DragClickPoint($initial=$null) {
     $wasEditor=$script:editorOpen;$script:editorOpen=$true;$f.Hide();$o=$null;$confirm=$null;$positionTimer=$null
@@ -483,28 +1164,17 @@ function DragClickPoint($initial=$null) {
         $positionTimer.Add_Tick({$coords.Text=('Drag circle | X: {0}, Y: {1}' -f ($o.Left+22),($o.Top+22))})
         $o.Add_Shown({$confirm.Show($o);$positionTimer.Start();$confirm.Activate()})
         [void]$o.ShowDialog();if($positionTimer){$positionTimer.Stop()};if($confirm){$confirm.Dispose();$confirm=$null};if(!$drag.Result){return};$x=$o.Left+22;$y=$o.Top+22;$o.Dispose();$o=$null;Start-Sleep -Milliseconds 150
-        [pscustomobject]@{X=[int]$x;Y=[int]$y;Screen=$true}
+        $thumb=CapturePointThumb $x $y
+        [pscustomobject]@{X=[int]$x;Y=[int]$y;Screen=$true;Thumb=$thumb}
     }catch{SetMacroStatus $_.Exception.Message}finally{if($positionTimer){$positionTimer.Stop();$positionTimer.Dispose()};if($confirm){$confirm.Dispose()};if($o){$o.Dispose()};$f.Show();$f.TopMost=$pin.Checked;$f.Activate();$script:editorOpen=$wasEditor;SyncClickMarkers}
 }
-$addClick=Btn $pc '+ Add point' 10 370 165 {$q=DragClickPoint;if($q){[void]$script:clickPoints.Add(($q|Add-Member -NotePropertyMembers @{Hold=10;Gap=10} -PassThru));RefreshClicker ($script:clickPoints.Count-1);SaveClicker}}
-$moveClick=Btn $pc 'Move point' 180 370 165 {$i=$clickList.SelectedIndex;if($i -ge 0){$q=DragClickPoint $script:clickPoints[$i];if($q){$old=$script:clickPoints[$i];$script:clickPoints[$i]=($q|Add-Member -NotePropertyMembers @{Hold=[int]$old.Hold;Gap=[int]$old.Gap} -PassThru);RefreshClicker $i;SaveClicker}}}
-$deleteClick=Btn $pc 'Remove point' 350 370 180 {$i=$clickList.SelectedIndex;if($i -ge 0){$script:clickPoints.RemoveAt($i);RefreshClicker $i;SaveClicker}}
-$clickOnce=Btn $pc 'Run once' 10 418 150 {StartMacro $true $true}
-$clickStart=Btn $pc 'Start (F6)' 166 418 190 {StartMacro $false $true};$clickStart.BackColor='#2e8b57'
-$clickStop=Btn $pc 'Stop (F8)' 362 418 168 {Stop1};$clickStop.Enabled=$false
-Add Label $pc 'Click points use exact screen coordinates. F8 stops.' 10 462 520 55|Out-Null
 try{
-    $source=$clickConfig;if(!(Test-Path $source)){$source=Join-Path $data 'clicker-v25.json'}
-    if(Test-Path $source){$db=Get-Content -LiteralPath $source -Raw|ConvertFrom-Json;$defaultHold=10;$defaultGap=10;if($db.PSObject.Properties['Hold']){$defaultHold=[int]$db.Hold};if($db.PSObject.Properties['Gap']){$defaultGap=[int]$db.Gap};foreach($pt in @($db.Points)){if($pt){
-        $h=$defaultHold;$g=$defaultGap;if($pt.PSObject.Properties['Hold']){$h=[int]$pt.Hold};if($pt.PSObject.Properties['Gap']){$g=[int]$pt.Gap}
-        $pt|Add-Member -NotePropertyName Hold -NotePropertyValue ([Math]::Max(1,[Math]::Min(60000,$h))) -Force
-        $pt|Add-Member -NotePropertyName Gap -NotePropertyValue ([Math]::Max(0,[Math]::Min(86400000,$g))) -Force
-        [void]$script:clickPoints.Add($pt)
-    }};$clickDelay.Value=$db.Delay;if($db.PSObject.Properties['TopMost']){$pin.Checked=[bool]$db.TopMost}}
-}catch{SetMacroStatus 'Could not load clicker settings.'}
+    $pinSource=$pinConfig;if(!(Test-Path $pinSource)){$pinSource=$clickConfig};if(!(Test-Path $pinSource)){$pinSource=Join-Path $data 'clicker-v25.json'}
+    if(Test-Path $pinSource){$pinDb=Get-Content -LiteralPath $pinSource -Raw|ConvertFrom-Json;if($pinDb.PSObject.Properties['TopMost']){$pin.Checked=[bool]$pinDb.TopMost}}
+}catch{SetMacroStatus 'Could not load pin preference.'}
+$pin.Add_CheckedChanged({SavePin})
 $tabs.Add_SelectedIndexChanged({SyncClickMarkers})
 $f.Add_VisibleChanged({SyncClickMarkers})
-RefreshClicker;$script:clickTimingReady=$true;$clickList.Add_SelectedIndexChanged({if(!$script:loadingClickTiming){SetClickTimingUi}});$clickDelay.Add_ValueChanged({SaveClicker});$clickHold.Add_ValueChanged({SavePointTiming});$clickGap.Add_ValueChanged({SavePointTiming});$pin.Add_CheckedChanged({SaveClicker})
 # ---- Shutdown tab (same task name as the console launcher)
 Add Label $p5 'Shut the whole PC down at:' 10 20 250 24 | Out-Null
 $dt=Add DateTimePicker $p5 '' 270 16 140 28; $dt.Format='Custom'; $dt.CustomFormat='h:mm tt'; $dt.ShowUpDown=$true; $dt.Value=(Get-Date).AddHours(1)
@@ -521,7 +1191,7 @@ function RefreshShutdown([bool]$force=$false){
 }
 Btn $p5 'Schedule shutdown' 10 70 255 {
   $when=(Get-Date).Date.Add($dt.Value.TimeOfDay);if($when -le (Get-Date)){$when=$when.AddDays(1)}
-  if([Windows.Forms.MessageBox]::Show("Schedule shutdown on $($when.ToString('f'))? Save your work first.",'Confirm','YesNo') -ne 'Yes'){return}
+  if((PanelMessage "Schedule shutdown on $($when.ToString('f'))? Save your work first." 'Confirm' 'YesNo') -ne 'Yes'){return}
   try{$action=New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\shutdown.exe') -Argument '/s /t 0';$trigger=New-ScheduledTaskTrigger -Once -At $when
     $principal=New-ScheduledTaskPrincipal -UserId $taskName.Substring('RobloxLauncherShutdown-'.Length) -LogonType Interactive -RunLevel Limited
     $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
@@ -540,17 +1210,17 @@ Type in the search box above to jump to anything. Highlighted words are things y
 
 ## Quick start
 1. **Add accounts (first time only):** open the **Play** tab, click **Manage accounts**, choose **2** in the console window, sign in through Edge and paste a game link. Then click **Reload list**.
-2. **Play:** tick the accounts you want and click **PLAY SELECTED**. Confirm in the console window. Your games tile themselves automatically.
+2. **Play:** tick the accounts you want and click **Play selected**. Confirm in the console window. Your games tile themselves automatically.
 3. **Games already running?** Do not start a new batch unless you intend to close the current games. Everything in the panel still works on them.
 
 ## Saved games
 - Click **Add game**, paste a public game link or Place ID, and name it. Existing account game IDs are imported on first use.
-- Choose **All selected accounts play one public game**, pick a favorite, tick accounts and press **PLAY SELECTED**. Their individual defaults are not overwritten. Switching launches a new batch after confirmation.
+- Choose **All selected accounts play one public game**, pick a favorite, tick accounts and press **Play selected**. Their individual defaults are not overwritten. Switching launches a new batch after confirmation.
 - Use **Edit / rename** or **Remove game** to manage favorites. To keep different games per account, choose the first play mode.
 
 ## Private server
 - Click **Add** in the private server library, type a name, then paste the full Roblox private server link.
-- Pick it in the box, choose **All selected accounts join one private server**, then **PLAY SELECTED**.
+- Pick it in the box, choose **All selected accounts join one private server**, then **Play selected**.
 - Every account must be allowed to join (the server owner sets that). Links are stored encrypted for your Windows user.
 
 ## Windows tab
@@ -558,18 +1228,12 @@ Type in the search box above to jump to anything. Highlighted words are things y
 - **Auto-arrange** tiles the windows: 1 = full screen, 2 = side by side, 3 = one big + two stacked, 4 or more = grid.
 > Turn off in-game fullscreen (**F11**) or the windows cannot be moved.
 
-## Macros and Auto Clicker
-- V25: capture and test an optional image inside each action editor. A non-match skips that action.
-- Auto Clicker: drag the red marker and press Enter to save. Esc cancels.
-- The Always on top checkbox is suspended while input runs to avoid covering the game.
-- Pick a saved macro or click **New**. **Copy** makes a reusable copy; settings save automatically.
-- Choose **All running Roblox windows** or **Selected window** (select its PID on the Windows tab).
-- Click **+ Action** to add a key, click, mouse hold or wait. Double-click a step to edit it. Use **Copy**, **Remove**, **Up** and **Down** to organize the list.
-- For a click, choose **Captured point**, then **Pick point**. Click on a visible game in the capture overlay; this does not send a game click. Coordinates are relative to the game client area. Keep the same in-game layout.
-- Optional: **Capture / replace image** selects a fixed image region. Set the match percentage and choose actions for match or no-match. **Test image** checks the selected game or first available game. This compares pixels at the captured region; it does not search the whole screen or recognize text. Recapture if the game size changes.
-- **Run once** tests one pass. **Start repeating** runs a complete action list for each target, then waits the configured time. **F8** stops; **F6** starts or stops while the panel is on Macros. Closing the panel stops its macro.
-- Keep games visible and the PC unlocked. The panel skips unsafe or unfocused windows. A sent input is not proof Roblox acted on it.
-- Old key and click steps are imported; older image rules need recapture. Legacy click targets may need to be selected again.
+## Macros
+- Choose a macro or click **New**. Use **+ Action** to combine point clicks, image-based clicks, keys and waits.
+- Double-click an action to edit timing or use **Move circle** to adjust the saved click location. For an image action, the verification region stays fixed; **Capture / replace image** changes the reference region and resets the click to its center.
+- Numbered circles show the click positions and hide during image checks and mouse input. Image actions check color similarity and automatically skip consistently dimmed regions.
+- **Run once** tests a pass; **Start repeating** repeats it. **F8** stops. Keep the target visible and clear of the dashboard. A sent click is not proof the application acted on it.
+- Old standalone Auto Clicker points import into a saved macro once. Old relative points may need repositioning. The original files remain unchanged.
 
 ## Updates
 - The Updates tab checks the private GitHub main branch. Stop input and close the launcher console before installing or rolling back. Personal data is stored separately.
@@ -578,14 +1242,18 @@ Type in the search box above to jump to anything. Highlighted words are things y
 - Pick a time and click **Schedule shutdown**. **Cancel shutdown** undoes it. It still works if you close the panel.
 
 ## Hotkeys
-- **F6** start / stop the selected macro
-- **F8** emergency stop
+- **F6** start / pause / resume the selected macro
+- **F8** emergency stop, or stops a recording
+- **Record** saves your clicks and keys as one action with their timing. **Edit** renames, repeats or splits it. Drags and mouse paths are not recorded. Never type passwords while recording.
+- In the action list: **Enter** edits, **Del** removes, **Ctrl+D** duplicates, **Ctrl+Z** undoes.
+- **Ctrl+click** or **Shift+click** picks several actions (**Ctrl+A** all). Drag or **Ctrl+Up/Down** moves them together.
 
 ## Troubleshooting
 - **Windows tab is empty:** check the process and game-window counts. Open or restore a desktop Roblox game and click Refresh games. The list also refreshes every 2 seconds when inputs are not held.
 - **Clicks or keys do nothing:** Roblox must not run as administrator and its window must be visible.
 - **Click misses the spot:** edit the action and pick its point again.
-- **Image never matches:** capture a smaller stable area and test the match percentage. Keep the original window size.
+- **Image never matches:** test the capture. Use Edit Layout to move or resize detection regions; recapture if the game's appearance changes.
+- **Floating controls:** drag the title bar away from click and image regions. Pause restores the dashboard; Resume collapses it.
 ! Many games ban auto-clicking and AFK macros. Check the game's rules and use at your own risk.
 '@
 Add Label $p6 'Search:' 10 14 70 24 | Out-Null; $hs=Add TextBox $p6 '' 80 10 320 28; $hc=Add Label $p6 '' 410 14 120 24
@@ -621,15 +1289,32 @@ function LoadAcc {
   try{if(Test-Path -LiteralPath $db){$j=ConvertFrom-Json -InputObject (Get-Content -LiteralPath $db -Raw -Encoding UTF8)
     foreach($x in @(ExpandPanelAccounts $j)){if(!$x.Profile -or $x.Profile -notmatch '^(Main|Alternate|Account-[a-f0-9]{32})$'){throw 'Invalid account record.'};$n=if($x.Username){"$($x.Name) (@$($x.Username))"}else{[string]$x.Name};$index=$acc.Items.Add($n);$script:accountKeys+=@([string]$x.Profile);$script:accountGames+=@([string]$x.PlaceId);if($old -contains $x.Profile){$acc.SetItemChecked($index,$true)}}}
     if(!$acc.Items.Count){$status.Text='No accounts yet. Click Manage accounts.'}
-  }catch{$acc.Items.Clear();$script:accountKeys=@();$script:accountGames=@();$status.Text='Could not read account list. Open Manage accounts.'}
+  }catch{$acc.Items.Clear();$script:accountKeys=@();$script:accountGames=@();$status.Text=('Could not read account list: '+$_.Exception.Message)}
 }
 $script:launcherProcess=$null
+$script:managingAccounts=$false
+$script:accountStamp=$null
+function AccountStamp {
+    $db=Join-Path $data 'accounts-edge-v13.json'
+    if(Test-Path -LiteralPath $db){$info=Get-Item -LiteralPath $db -ErrorAction Stop;return "$($info.LastWriteTimeUtc.Ticks):$($info.Length)"};return 'missing'
+}
+function RefreshAccountChanges {
+    try{
+        $stamp=AccountStamp
+        if($stamp -ne $script:accountStamp){LoadAcc;$script:accountStamp=$stamp}
+        if($script:managingAccounts -and $script:launcherProcess -and $script:launcherProcess.HasExited){
+            $script:managingAccounts=$false;LoadAcc;$script:accountStamp=AccountStamp
+            $f.WindowState='Normal';$f.TopMost=$pin.Checked;$f.Activate()
+            if($script:launcherProcess.ExitCode -ne 0){$status.Text='Account manager exited with an error. Check its console message or launcher-v20.log in LocalAppData.'}
+        }
+    }catch{$status.Text=('Could not refresh accounts: '+$_.Exception.Message)}
+}
 function Launcher($arg) { if(!(Test-Path -LiteralPath $bat)){ $status.Text='Roblox Tool.bat is missing.'; return $false }
   if($script:launcherProcess -and !$script:launcherProcess.HasExited){$status.Text='Close the open launcher console first.';return $false}
-  if(!$arg){$arg='/launcher'}; $script:launcherProcess=Start-Process -FilePath $bat -ArgumentList $arg -PassThru; return $true }
-Btn $p0 'Select all' 10 158 170 { for($i=0;$i -lt $acc.Items.Count;$i++){ $acc.SetItemChecked($i,$true) } } | Out-Null
-Btn $p0 'Reload list' 186 158 170 { LoadAcc; if($script:gamesWritable -and !(Test-Path -LiteralPath $gamePath)){LoadGames} } | Out-Null
-Btn $p0 'Manage accounts' 362 158 168 { [void](Launcher $null) } | Out-Null
+  if(!$arg){$arg='/launcher'}; $script:launcherProcess=Start-Process -FilePath $bat -ArgumentList $arg -PassThru -ErrorAction Stop; return $true }
+Btn $p0 'Select all / none' 10 158 170 { $check=$acc.CheckedIndices.Count -lt $acc.Items.Count; for($i=0;$i -lt $acc.Items.Count;$i++){ $acc.SetItemChecked($i,$check) } } | Out-Null
+Btn $p0 'Reload list' 186 158 170 {LoadAcc;LoadGames;LoadServers} | Out-Null
+Btn $p0 'Manage accounts' 362 158 168 {try{if($script:on){Stop1};if(Launcher $null){$script:managingAccounts=$true;$f.WindowState='Minimized';$status.Text='Use the account manager console. The list refreshes automatically.'}}catch{PanelError ('Could not open account manager: '+$_.Exception.Message)}} | Out-Null
 # Public game library is separate from account defaults and encrypted private invites.
 $gamePath=Join-Path $data 'saved-games-v23.json'
 $script:games=@();$script:gamesWritable=$true
@@ -641,7 +1326,7 @@ $gamePick=Add ComboBox $p0 '' 10 262 520 28; $gamePick.DropDownStyle='DropDownLi
 function PublicPlaceId([string]$value){
     if(!$value){return};$value=$value.Trim()
     if($value -match '^[1-9][0-9]{0,19}$'){return $value}
-    if($value -match '^https://(?:www\.)?roblox\.com/games/([1-9][0-9]{0,19})(?:/[A-Za-z0-9_.%~-]*)?/?$'){return $Matches[1]}
+    if($value -match '^https://(?:www\.)?roblox\.com/games/([1-9][0-9]{0,19})(?:[/?#].*)?$' -and $value -notmatch '[?&]privateServerLinkCode='){return $Matches[1]}
 }
 function SaveGameLibrary($items){
     if(!$script:gamesWritable){throw 'The saved games file could not be read. It has not been overwritten.'}
@@ -658,6 +1343,7 @@ function ReloadGames([int]$index=0){
 }
 function LoadGames {
     try{
+        $script:gamesWritable=$true
         $items=@()
         if(Test-Path -LiteralPath $gamePath){
             $doc=Get-Content -LiteralPath $gamePath -Raw -Encoding UTF8|ConvertFrom-Json
@@ -672,44 +1358,84 @@ function LoadGames {
     ReloadGames
 }
 function EditSavedGame([bool]$edit){
-    if(!$script:gamesWritable){$status.Text='Saved games file needs repair; original kept.';return}
+    if(!$script:gamesWritable){PanelError 'Saved games file needs repair; original kept. Check the saved-games-v23.json file in LocalAppData.';return}
     $i=$gamePick.SelectedIndex;if($edit -and $i -lt 0){$status.Text='Choose a game to edit.';return}
     $oldName='';$oldId='';if($edit){$oldName=$script:games[$i].Name;$oldId=$script:games[$i].PlaceId}
-    $url=[Microsoft.VisualBasic.Interaction]::InputBox('Paste a public Roblox game URL (without ? parameters) or its numeric Place ID. Private invites belong in the private server library.','Saved public game',$oldId).Trim()
-    if(!$url){return};$id=PublicPlaceId $url;if(!$id){$status.Text='Invalid public game link. Use roblox.com/games/123... or a Place ID.';return}
+    $url=(PanelInput 'Paste a public Roblox game URL or its numeric Place ID. Private invites belong in the private server library.' 'Saved public game' $oldId).Trim()
+    if(!$url){return};$id=PublicPlaceId $url;if(!$id){PanelError 'Invalid public game link. Use roblox.com/games/123... or a Place ID.';return}
     for($j=0;$j -lt $script:games.Count;$j++){if($script:games[$j].PlaceId -eq $id -and (!$edit -or $i -ne $j)){$gamePick.SelectedIndex=$j;$status.Text='That game is already saved. Selected it for you.';$playMode.SelectedIndex=1;return}}
     if(!$oldName){$oldName='Game '+$id;if($url -match '/games/[0-9]+/([A-Za-z0-9_-]+)'){$oldName=$Matches[1].Replace('-',' ')}}
     if($oldName.Length -gt 80){$oldName=$oldName.Substring(0,80)}
-    $name=[Microsoft.VisualBasic.Interaction]::InputBox('Give the game a recognizable name.','Game name',$oldName).Trim()
-    if(!$name){return};if($name.Length -gt 80 -or $name -match '[\x00-\x1f]'){$status.Text='Use a name of 1 to 80 characters.';return}
-    $next=@($script:games);$record=[pscustomobject]@{Name=$name;PlaceId=$id}
+    $name=(PanelInput 'Give the game a recognizable name.' 'Game name' $oldName).Trim()
+    if(!$name){return};if($name.Length -gt 80 -or $name -match '[\x00-\x1f]'){PanelError 'Use a name of 1 to 80 characters.';return}
+    $next=@(foreach($existing in $script:games){$existing});$record=[pscustomobject]@{Name=$name;PlaceId=$id}
     if($edit){$next[$i]=$record}else{$next+=@($record);$i=$next.Count-1}
-    try{SaveGameLibrary $next;$script:games=$next;ReloadGames $i;$playMode.SelectedIndex=1;$status.Text=('Saved: '+$name)}catch{$status.Text=('Could not save game: '+$_.Exception.Message)}
+    try{SaveGameLibrary $next;$script:games=$next;ReloadGames $i;$playMode.SelectedIndex=1;$status.Text=('Saved: '+$name)}catch{PanelError ('Could not save game: '+$_.Exception.Message)}
 }
 $addGame=Btn $p0 'Add game' 10 296 170 {EditSavedGame $false}
 $editGame=Btn $p0 'Edit / rename' 186 296 170 {EditSavedGame $true}
 $removeGame=Btn $p0 'Remove game' 362 296 168 {
     $i=$gamePick.SelectedIndex;if($i -lt 0){return}
-    if([Windows.Forms.MessageBox]::Show(('Remove '+$script:games[$i].Name+' from favorites? Account defaults will stay unchanged.'),'Remove game','YesNo') -ne 'Yes'){return}
+    if((PanelMessage ('Remove '+$script:games[$i].Name+' from favorites? Account defaults will stay unchanged.') 'Remove game' 'YesNo') -ne 'Yes'){return}
     $next=@(for($j=0;$j -lt $script:games.Count;$j++){if($j -ne $i){$script:games[$j]}})
-    try{SaveGameLibrary $next;$script:games=$next;ReloadGames $i;$status.Text='Game removed from favorites.'}catch{$status.Text=('Could not remove game: '+$_.Exception.Message)}
+    try{SaveGameLibrary $next;$script:games=$next;ReloadGames $i;$status.Text='Game removed from favorites.'}catch{PanelError ('Could not remove game: '+$_.Exception.Message)}
 }
 Add Label $p0 'Private server library' 10 354 520 24 | Out-Null
 $srv=Add ComboBox $p0 '' 10 380 330 28; $srv.DropDownStyle='DropDownList'
 $servers=New-Object Collections.ArrayList
-function ReloadSrv { $srv.Items.Clear(); foreach($s in $servers){ [void]$srv.Items.Add($s.name) }; if($srv.Items.Count){ $srv.SelectedIndex=0 } }
-Btn $p0 'Add' 346 376 85 { $n=[Microsoft.VisualBasic.Interaction]::InputBox('Name (e.g. My VIP server):','Add private server',''); if(!$n){ return }
-  $l=[Microsoft.VisualBasic.Interaction]::InputBox('Paste the full Roblox private server link:','Add private server',''); if($l -notmatch '^https://(www\.)?roblox\.com/'){ $status.Text='That is not a Roblox link.'; return }
-  [void]$servers.Add(@{name=$n; link=(ConvertTo-SecureString $l.Trim() -AsPlainText -Force | ConvertFrom-SecureString)}); ReloadSrv; $srv.SelectedIndex=$srv.Items.Count-1;$playMode.SelectedIndex=2
-  ConvertTo-Json @($servers) | Set-Content -LiteralPath $srvf } | Out-Null
-Btn $p0 'Remove' 437 376 93 { $i=$srv.SelectedIndex; if($i -ge 0){ $servers.RemoveAt($i); ReloadSrv; ConvertTo-Json @($servers) | Set-Content -LiteralPath $srvf } } | Out-Null
+$script:serversWritable=$true
+function ReloadSrv([int]$index=0){$srv.Items.Clear();foreach($server in $servers){[void]$srv.Items.Add([string]$server.name)};if($srv.Items.Count){$srv.SelectedIndex=[Math]::Max(0,[Math]::Min($index,$srv.Items.Count-1))}}
+function LoadServers {
+    try{
+        $next=New-Object Collections.ArrayList
+        if(Test-Path -LiteralPath $srvf){
+            $raw=[IO.File]::ReadAllText($srvf).Trim()
+            if($raw -and $raw -ne 'null'){
+                $decoded=ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+                foreach($server in @($decoded)){if(!$server){continue};if(!$server.name -or !$server.link){throw 'Invalid private server record.'};[void]$next.Add(@{name=[string]$server.name;link=[string]$server.link})}
+            }
+        }
+        $servers.Clear();foreach($server in $next){[void]$servers.Add($server)};$script:serversWritable=$true;ReloadSrv
+    }catch{$script:serversWritable=$false;$status.Text=('Could not load private servers; original file kept: '+$_.Exception.Message)}
+}
+function SaveServers($items){
+    if(!$script:serversWritable){throw 'Private server file could not be read. Original file kept.'}
+    $tmp=$srvf+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    try{
+        [IO.File]::WriteAllText($tmp,(ConvertTo-Json -InputObject @($items) -Depth 5),[Text.UTF8Encoding]::new($false))
+        if([IO.File]::Exists($srvf)){[IO.File]::Replace($tmp,$srvf,($srvf+'.bak'))}else{[IO.File]::Move($tmp,$srvf)}
+    }finally{if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}}
+}
+function PanelPrivateUrl([string]$value){
+    if(!$value){return};$value=$value.Trim();if($value.Length -gt 2048){return}
+    if($value -match '^https://(?:www\.)?roblox\.com/share\?(?:code=([A-Za-z0-9_-]{1,256})&type=Server|type=Server&code=([A-Za-z0-9_-]{1,256}))$'){
+        $code=if($Matches[1]){$Matches[1]}else{$Matches[2]};return ('https://www.roblox.com/share?code='+$code+'&type=Server')
+    }
+    if($value -match '^https://(?:www\.)?roblox\.com/games/([1-9][0-9]{0,19})(?:/[A-Za-z0-9_.%~-]*)?/?\?privateServerLinkCode=([A-Za-z0-9_-]{1,256})$'){return ('https://www.roblox.com/games/'+$Matches[1]+'?privateServerLinkCode='+$Matches[2])}
+}
+Btn $p0 'Add' 346 376 85 {
+    try{
+        $name=(PanelInput 'Name (e.g. My VIP server):' 'Add private server').Trim();if(!$name){return}
+        $link=(PanelInput 'Paste the full Roblox private server invitation:' 'Add private server').Trim();if(!$link){return}
+        $url=PanelPrivateUrl $link;if(!$url){throw 'Use an official Roblox private server invitation, not a public game link.'}
+        $secret=ConvertTo-SecureString -String $url -AsPlainText -Force -ErrorAction Stop
+        try{$encrypted=ConvertFrom-SecureString -SecureString $secret -ErrorAction Stop}finally{$secret.Dispose()}
+        $record=@{name=$name;link=$encrypted};$next=@(foreach($server in $servers){$server});$next+=@($record)
+        SaveServers $next;[void]$servers.Add($record);ReloadSrv ($servers.Count-1);$playMode.SelectedIndex=2;$status.Text=('Saved private server: '+$name)
+    }catch{PanelError ('Could not save private server: '+$_.Exception.Message)}
+} | Out-Null
+Btn $p0 'Remove' 437 376 93 {
+    $i=$srv.SelectedIndex;if($i -lt 0){return}
+    if((PanelMessage ('Remove '+$servers[$i].name+'?') 'Remove private server' 'YesNo') -ne 'Yes'){return}
+    try{$next=@(for($j=0;$j -lt $servers.Count;$j++){if($j -ne $i){$servers[$j]}});SaveServers $next;$servers.RemoveAt($i);ReloadSrv $i;$status.Text='Private server removed.'}catch{PanelError ('Could not remove private server: '+$_.Exception.Message)}
+} | Out-Null
 $modeHint=Add Label $p0 'Each checked account uses its own game. Choose another play mode to switch together.' 10 416 520 44
 $playMode.Add_SelectedIndexChanged({
     $modeHint.Text=switch($playMode.SelectedIndex){1{'One public game for all checked accounts. This does not change their saved defaults.'} 2{'All checked accounts use the selected invitation. Each account needs permission.'} default{'Each checked account uses its own saved game.'}}
 })
 $gamePick.Add_SelectionChangeCommitted({$playMode.SelectedIndex=1})
 $srv.Add_SelectionChangeCommitted({$playMode.SelectedIndex=2})
-$play=Btn $p0 'PLAY SELECTED' 10 468 520 {
+$play=Btn $p0 'Play selected' 10 468 520 {
     $ids=@($acc.CheckedIndices);if(!$ids.Count){$status.Text='Tick at least one account.';return}
     $privateUrl='';$override='';$isPrivate=$playMode.SelectedIndex -eq 2
     if($playMode.SelectedIndex -eq 1){$i=$gamePick.SelectedIndex;if($i -lt 0){$status.Text='Add and pick a saved public game first.';return};$override=PublicPlaceId $script:games[$i].PlaceId;if(!$override){$status.Text='Invalid saved game. Edit it and retry.';return}}
@@ -730,22 +1456,181 @@ $play=Btn $p0 'PLAY SELECTED' 10 468 520 {
 $play.BackColor='#2e8b57'
 
 # ---- Cooperative scheduler: no blocking waits for a macro sequence.
-function ReleaseHeld {
-    $h=$script:held; $script:held=$null
-    if(!$h){return}
+function SendRelease($h){
     if($h.Kind -eq 'key'){[W]::keybd_event([byte]$h.VK,[byte]$h.Scan,[uint32]($h.Flags -bor 2),[UIntPtr]::Zero)}
     else{[W]::mouse_event([uint32]$h.Up,0,0,0,[UIntPtr]::Zero)}
 }
+function ReleaseHeld {
+    if($script:timeline){foreach($id in @($script:timeline.Held.Keys)){SendRelease $script:timeline.Held[$id]};$script:timeline.Held.Clear()}
+    $h=$script:held; $script:held=$null
+    if($h){SendRelease $h}
+}
 function SetRunningUi([bool]$active){
-    $f.TopMost=$pin.Checked;foreach($c in @($addClick,$moveClick,$deleteClick,$clickOnce,$clickStart,$clickDelay,$clickHold,$clickGap)){$c.Enabled=!$active};$clickStop.Enabled=$active;$newMacro.Enabled=!$active;$macroPick.Enabled=!$active;SetClickTimingUi
-    $stopMacro.Enabled=$active;$play.Enabled=!$active;UpdateMacroEditor
+    $f.TopMost=$pin.Checked;$newMacro.Enabled=!$active;$macroPick.Enabled=!$active;$importMacro.Enabled=!$active
+    $recordBtn.Enabled=!$active;$stopMacro.Enabled=$active;$play.Enabled=!$active;UpdateMacroEditor;$runMacro.Text=if($script:paused){'Resume (F6)'}else{'Start repeating (F6)'};if($script:paused){$runMacro.Enabled=$true}
+}
+function ShowControlBar{
+    if(!$script:controlBar){
+        $bar=New-Object FloatingControls;$bar.Text='Roblox Tool';$bar.ClientSize='286,70';$bar.FormBorderStyle='FixedToolWindow';$bar.StartPosition='Manual';$bar.ShowInTaskbar=$false;$bar.TopMost=$true;$bar.MaximizeBox=$false;$bar.MinimizeBox=$false
+        $bar.BackColor='#22242d';$bar.ForeColor='White';$bar.Font=$f.Font
+        $script:barStatus=Add Label $bar 'Running' 8 4 270 24
+        [void](Btn $bar 'Pause' 8 30 132 {PauseMacro});[void](Btn $bar 'Stop (F8)' 146 30 132 {Stop1})
+        $bar.Add_FormClosing({param($sender,$e) if($script:on){$e.Cancel=$true;PauseMacro}});[Ui]::Window($bar);$script:controlBar=$bar
+    }
+    # Anchor at the current dashboard top-left on every start/resume; clamp only if off-screen.
+    $bounds=if($f.WindowState -eq 'Normal'){$f.Bounds}else{$f.RestoreBounds}
+    $r=[Windows.Forms.Screen]::FromRectangle($bounds).WorkingArea
+    $bar=$script:controlBar
+    $x=[Math]::Max($r.Left,[Math]::Min($bounds.Left,$r.Right-$bar.Width))
+    $y=[Math]::Max($r.Top,[Math]::Min($bounds.Top,$r.Bottom-$bar.Height))
+    $bar.Location=[Drawing.Point]::new([int]$x,[int]$y)
+    $f.Hide();$bar.Show();$bar.TopMost=$true
+}
+function RestoreDashboard{
+    if($script:controlBar){$script:controlBar.Hide()};if(!$f.IsDisposed){$f.Show();$f.WindowState='Normal';$f.TopMost=$pin.Checked;$f.Activate()}
+}
+function PauseMacro{
+    if(!$script:on -or $script:paused){return}
+    $script:pauseMs=[Math]::Max(0,($script:due-(Get-Date)).TotalMilliseconds)
+    # Never leave input held while the dashboard is open. An interrupted hold counts as completed.
+    if($script:held){$after=$script:held.After;ReleaseHeld;$script:phase=$after;$script:pauseMs=$script:actionGap}
+    if($script:timeline){ReleaseHeld;$script:timeline.Watch.Stop();$script:timeline.Glide=$null;$script:timeline.Aimed=-1;$script:pauseMs=100}
+    $script:paused=$true;$script:markerInputHidden=$false;RestoreDashboard;SetRunningUi $true;SyncClickMarkers;SetMacroStatus 'Paused. Resume continues from the current action.'
+}
+function ResumeMacro{
+    if(!$script:on -or !$script:paused){return}
+    try{$script:paused=$false;SetRunningUi $true;ShowControlBar
+    if($script:phase -in @('Glide','MouseReady') -and $script:pendingMouse){$script:phase='MouseReady';$script:pendingMouse.VerifyOnResume=$true;[W]::MovePointer([int]$script:pendingMouse.Point.X,[int]$script:pendingMouse.Point.Y);$script:pauseMs=[Math]::Max(100,$script:pauseMs)}
+    if($script:timeline){$script:timeline.Watch.Start()}
+    $script:due=(Get-Date).AddMilliseconds($script:pauseMs);$script:next=$script:due;SetMacroStatus 'Running (resumed)'}catch{Stop1 ('Resume failed: '+$_.Exception.Message)}
 }
 function Stop1([string]$msg='Macro stopped.'){
-    try{ReleaseHeld}finally{$script:on=$false;$script:run=$null;$script:phase='Idle';$script:next=[datetime]::MinValue;$script:target=$null;$script:clickAgain=$null;$script:runningClicker=$false;SetRunningUi $false;SyncClickMarkers;SetMacroStatus $msg}
+    try{ReleaseHeld}finally{$script:on=$false;$script:paused=$false;$script:run=$null;$script:phase='Idle';$script:next=[datetime]::MinValue;$script:target=$null;$script:clickAgain=$null;$script:pendingMouse=$null;$script:timeline=$null;$script:markerInputHidden=$false;RestoreDashboard;SetRunningUi $false;SyncClickMarkers;SetMacroStatus $msg}
+}
+function PointLine($a,[string]$thumb=''){
+    $word=switch($a.Kind){'click'{'ClickScreen'}'doubleclick'{'DoubleClickScreen'}'rightclick'{'RightClickScreen'}'holdclick'{'HoldClickScreen'}default{throw 'Invalid point action.'}}
+    $line="Repeat $($a.Count) Gap $($a.Gap) $word $([int]$a.X) $([int]$a.Y) $($a.Ms)"
+    if($thumb){$line='Thumb '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($thumb))+' '+$line};return $line
+}
+function GuardLine($a,$guard,$children){
+    if($a.Kind -eq 'group'){return ('Group '+(EncodeAction @{Guard=$guard;Children=@($children);DefaultMs=$a.DefaultMs;DefaultGap=$a.DefaultGap;DefaultCount=$a.DefaultCount}))}
+    $word=switch($a.Kind){'click'{'ClickMatch'}'doubleclick'{'DoubleClickMatch'}'rightclick'{'RightClickMatch'}'holdclick'{'HoldClickMatch'}'key'{$a.Key}'wait'{'Wait'}default{throw 'Invalid guarded action.'}}
+    return "Repeat $($a.Count) Gap $($a.Gap) Guard $(EncodeAction $guard) $word $($a.Ms)"
+}
+function PortableLine([string]$line,[bool]$import,[int]$depth=0){
+    if($depth -gt 1){throw 'Nested groups are not supported.'}
+    $a=ParseStep $line
+    if($depth -gt 0 -and $a.Kind -eq 'group'){throw 'Nested groups are not supported.'}
+    if($a.Guard){
+        $g=$a.Guard
+        if($import){
+            if(!$g.PSObject.Properties['ImageBytes']){throw 'Missing image data.'}
+            $bytes=[Convert]::FromBase64String([string]$g.ImageBytes);if($bytes.Length -gt 10485760 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid PNG image.'}
+            $target=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($target,$bytes);$g.Png=$target;$g.PSObject.Properties.Remove('ImageBytes')
+        }else{
+            if(!(Test-Path -LiteralPath $g.Png -PathType Leaf)){throw 'A captured image is missing.'};$bytes=[IO.File]::ReadAllBytes([string]$g.Png);if($bytes.Length -gt 10485760){throw 'Captured image too large.'};$g|Add-Member NoteProperty ImageBytes ([Convert]::ToBase64String($bytes)) -Force;$g.Png=''
+        }
+        if($a.Kind -eq 'group'){$children=@(foreach($child in $a.Children){PortableLine $child $import ($depth+1)});return (GuardLine $a $g $children)}
+        $word=switch($a.Kind){'click'{'ClickMatch'}'doubleclick'{'DoubleClickMatch'}'rightclick'{'RightClickMatch'}'holdclick'{'HoldClickMatch'}'key'{$a.Key}'wait'{'Wait'}default{throw 'Invalid guarded action.'}}
+        return "Repeat $($a.Count) Gap $($a.Gap) Guard $(EncodeAction $g) $word $($a.Ms)"
+    }
+    if($a.Kind -eq 'recording'){
+        foreach($ev in $a.Events){
+            $source=[string]$ev.T;$ev.T=''
+            if($import){
+                if($source.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($source.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$ev.T=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($ev.T,$bytes)}
+            }elseif($source -and (Test-Path -LiteralPath $source -PathType Leaf)){$bytes=[IO.File]::ReadAllBytes($source);if($bytes.Length -le 1048576){$ev.T='embedded:'+[Convert]::ToBase64String($bytes)}}
+        }
+        return (RecordingLine $a)
+    }
+    if($a.Thumb -and $a.Location -eq 'screen'){
+        $thumb='';if($import){
+            if($a.Thumb.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($a.Thumb.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$thumb=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($thumb,$bytes)}
+        }elseif(Test-Path -LiteralPath $a.Thumb -PathType Leaf){$bytes=[IO.File]::ReadAllBytes([string]$a.Thumb);if($bytes.Length -le 1048576){$thumb='embedded:'+ [Convert]::ToBase64String($bytes)}}
+        return (PointLine $a $thumb)
+    }
+    return $line
+}
+function ScaleCoordinate([double]$value,[double]$oldOrigin,[double]$oldSize,[double]$newOrigin,[double]$newSize){
+    return [int][Math]::Round($newOrigin+($value-$oldOrigin)*$newSize/$oldSize)
+}
+function ScaleLayoutLine([string]$line,$old,$screen){
+    $a=ParseStep $line
+    if($a.Kind -eq 'recording'){
+        foreach($ev in $a.Events){if($ev.M){
+            $x=ScaleCoordinate $ev.X $old.X $old.W $screen.X $screen.Width;$y=ScaleCoordinate $ev.Y $old.Y $old.H $screen.Y $screen.Height
+            $ev.X=[Math]::Max($screen.Left,[Math]::Min($screen.Right-1,$x));$ev.Y=[Math]::Max($screen.Top,[Math]::Min($screen.Bottom-1,$y))
+        }}
+        return (RecordingLine $a)
+    }
+    if($a.Guard){
+        $g=ResolveImageRegion $a.Guard;if(!$g){return $line};$pt=ImageClickPoint $g
+        $x=ScaleCoordinate $g.ScreenX $old.X $old.W $screen.X $screen.Width;$y=ScaleCoordinate $g.ScreenY $old.Y $old.H $screen.Y $screen.Height
+        $w=[Math]::Max(8,[Math]::Min($screen.Width,[int][Math]::Round($g.W*$screen.Width/[double]$old.W)));$h=[Math]::Max(8,[Math]::Min($screen.Height,[int][Math]::Round($g.H*$screen.Height/[double]$old.H)))
+        $g.ScreenX=[Math]::Max($screen.Left,[Math]::Min($screen.Right-$w,$x));$g.ScreenY=[Math]::Max($screen.Top,[Math]::Min($screen.Bottom-$h,$y));$g.W=$w;$g.H=$h
+        $cx=ScaleCoordinate $pt.X $old.X $old.W $screen.X $screen.Width;$cy=ScaleCoordinate $pt.Y $old.Y $old.H $screen.Y $screen.Height
+        $g|Add-Member -NotePropertyMembers @{ClickX=[Math]::Max($screen.Left,[Math]::Min($screen.Right-1,$cx));ClickY=[Math]::Max($screen.Top,[Math]::Min($screen.Bottom-1,$cy))} -Force
+        $children=@();if($a.Kind -eq 'group'){$children=@(foreach($child in $a.Children){ScaleLayoutLine $child $old $screen})};return (GuardLine $a $g $children)
+    }
+    if($a.Location -eq 'screen'){$x=ScaleCoordinate $a.X $old.X $old.W $screen.X $screen.Width;$y=ScaleCoordinate $a.Y $old.Y $old.H $screen.Y $screen.Height;$a.X=[Math]::Max($screen.Left,[Math]::Min($screen.Right-1,$x));$a.Y=[Math]::Max($screen.Top,[Math]::Min($screen.Bottom-1,$y));return (PointLine $a $a.Thumb)}
+    return $line
+}
+function CollectLayoutItems($lines,[string]$prefix=''){
+    $i=0;foreach($line in @($lines)){$i++;$id=if($prefix){"$prefix.$i"}else{"$i"};$a=ParseStep $line
+        if($a.Guard){$g=ResolveImageRegion $a.Guard;if($g){
+            $linked=if($a.Kind -eq 'group'){''}else{"$id-click"}
+            [LayoutItem]::new("$id-region","$id. Image",$true,[int]$g.ScreenX,[int]$g.ScreenY,[int]$g.W,[int]$g.H,[string]$g.Png,$linked)
+            if($a.Kind -ne 'group'){$pt=ImageClickPoint $g;[LayoutItem]::new("$id-click","$id. Click",$false,([int]$pt.X-22),([int]$pt.Y-22),44,44,[string]$g.Png,'')}
+        };if($a.Kind -eq 'group'){CollectLayoutItems $a.Children $id}}
+        elseif($a.Location -eq 'screen'){[LayoutItem]::new("$id-click","$id. Click",$false,([int]$a.X-22),([int]$a.Y-22),44,44,[string]$a.Thumb,'')}
+    }
+}
+function ApplyLayoutLines($lines,$items,$dialog,[string]$prefix=''){
+    $i=0;foreach($line in @($lines)){$i++;$id=if($prefix){"$prefix.$i"}else{"$i"};$a=ParseStep $line
+        if($a.Guard){$g=ResolveImageRegion $a.Guard;if(!$g){$line;continue};$oldPoint=ImageClickPoint $g;$region=$items["$id-region"];$circle=$items["$id-click"]
+            if($region){$r=$region.Area;$orig=$region.Original;$g.ScreenX=$r.X;$g.ScreenY=$r.Y;$g.W=$r.Width;$g.H=$r.Height
+                if($circle){$c=$circle.Area;$cx=$c.X+[int]($c.Width/2);$cy=$c.Y+[int]($c.Height/2)}else{$cx=$r.X+[int][Math]::Round(($oldPoint.X-$orig.X)*$r.Width/[double]$orig.Width);$cy=$r.Y+[int][Math]::Round(($oldPoint.Y-$orig.Y)*$r.Height/[double]$orig.Height)}
+                $g|Add-Member -NotePropertyMembers @{ClickX=$cx;ClickY=$cy} -Force
+            }
+            $children=@();if($a.Kind -eq 'group'){$children=@(ApplyLayoutLines $a.Children $items $dialog $id)};GuardLine $a $g $children
+        }elseif($a.Location -eq 'screen' -and $items["$id-click"]){$circle=$items["$id-click"];$r=$circle.Area;$a.X=$r.X+[int]($r.Width/2);$a.Y=$r.Y+[int]($r.Height/2);$thumb=$a.Thumb
+            if(!$thumb -or $r -ne $circle.Original){$newThumb=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');$dialog.SavePointThumb($circle.Id,$newThumb);if(Test-Path -LiteralPath $newThumb){$thumb=$newThumb}}
+            PointLine $a $thumb
+        }else{$line}
+    }
+}
+function EditMacroLayout{
+    if($script:on){return};$m=CurrentMacro;if(!$m){return};$dialog=$null;$entries=@();$script:editorOpen=$true;SyncClickMarkers
+    try{
+        $entries=@(CollectLayoutItems @($m.Steps));if(!$entries.Count){SetMacroStatus 'No saved click points or image regions to adjust.';return}
+        $f.Hide();Start-Sleep -Milliseconds 200;$dialog=[LayoutEditor]::new([LayoutItem[]]$entries)
+        if($dialog.ShowDialog() -eq 'OK'){
+            $map=@{};foreach($item in $entries){$map[$item.Id]=$item};$updated=@(ApplyLayoutLines @($m.Steps) $map $dialog);foreach($line in $updated){[void](ParseStep $line)}
+            WriteSteps $updated;RefreshSteps;SetMacroStatus 'Layout saved. Test the resized image regions before running.'
+        }
+    }catch{RestoreDashboard;PanelError $_.Exception.Message}finally{if($dialog){$dialog.Dispose()}else{foreach($item in $entries){$item.Dispose()}};$script:editorOpen=$false;RestoreDashboard;SyncClickMarkers}
+}
+function ExportMacroConfig{
+    $m=CurrentMacro;if(!$m){return};$dialog=New-Object Windows.Forms.SaveFileDialog;$dialog.Filter='Macro configuration (*.zip)|*.zip';$dialog.FileName='macro.zip';$script:editorOpen=$true;SyncClickMarkers
+    try{if($dialog.ShowDialog($f) -ne 'OK'){return};Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+        $lines=@(foreach($line in @($m.Steps)){PortableLine $line $false});$screen=[Windows.Forms.SystemInformation]::VirtualScreen;$manifest=@{Version=1;Screen=@{X=$screen.X;Y=$screen.Y;W=$screen.Width;H=$screen.Height};Name=$m.Name;Repeat=$m.Repeat;Unit=$m.Unit;CycleLimit=$m.CycleLimit;Steps=$lines}|ConvertTo-Json -Depth 12
+        if([Text.Encoding]::UTF8.GetByteCount($manifest) -gt 52428800){throw 'Macro package exceeds 50 MB.'}
+        $tmp=$dialog.FileName+'.'+[guid]::NewGuid().ToString('N')+'.tmp';try{$zip=[IO.Compression.ZipFile]::Open($tmp,[IO.Compression.ZipArchiveMode]::Create);try{$entry=$zip.CreateEntry('macro.json');$writer=[IO.StreamWriter]::new($entry.Open());try{$writer.Write($manifest)}finally{$writer.Dispose()}}finally{$zip.Dispose()};if(Test-Path -LiteralPath $dialog.FileName){[IO.File]::Replace($tmp,$dialog.FileName,$null)}else{[IO.File]::Move($tmp,$dialog.FileName)}}finally{if(Test-Path -LiteralPath $tmp){Remove-Item -LiteralPath $tmp -Force}}
+        SetMacroStatus 'Macro exported.'
+    }catch{PanelError $_.Exception.Message}finally{$dialog.Dispose();$script:editorOpen=$false;SyncClickMarkers}
+}
+function ImportMacroConfig{
+    $dialog=New-Object Windows.Forms.OpenFileDialog;$dialog.Filter='Macro configuration (*.zip)|*.zip';$script:editorOpen=$true;SyncClickMarkers
+    try{if($dialog.ShowDialog($f) -ne 'OK'){return};Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+        $zip=[IO.Compression.ZipFile]::OpenRead($dialog.FileName);try{$entry=$zip.GetEntry('macro.json');if(!$entry -or $entry.Length -gt 52428800){throw 'Invalid or oversized macro package.'};$reader=[IO.StreamReader]::new($entry.Open());try{$m=$reader.ReadToEnd()|ConvertFrom-Json -ErrorAction Stop}finally{$reader.Dispose()}}finally{$zip.Dispose()}
+        if($m.Version -ne 1 -or !$m.Name -or @($m.Steps).Count -gt 5000 -or $m.Unit -notin @(0,1,2,3) -or [double]$m.Repeat -lt 0 -or [double]$m.Repeat*@(1000,60000,3600000,1)[[int]$m.Unit] -gt 86400000 -or [int]$m.CycleLimit -lt 0 -or [int]$m.CycleLimit -gt 1000000){throw 'Invalid macro configuration.'}
+        $screen=[Windows.Forms.SystemInformation]::VirtualScreen;$lines=@(foreach($line in @($m.Steps)){$local=PortableLine $line $true;if($m.Screen -and [double]$m.Screen.W -gt 0 -and [double]$m.Screen.H -gt 0){ScaleLayoutLine $local $m.Screen $screen}else{$local}});$record=MacroRecord ([string]$m.Name+' (imported)') $m.Repeat $m.Unit $true $lines;$record.CycleLimit=[int]$m.CycleLimit
+        [void]$script:macros.Add($record);ReloadMacroList ($script:macros.Count-1);SaveMacros;SetMacroStatus 'Macro imported. Check screen positions before running.'
+    }catch{PanelError $_.Exception.Message}finally{$dialog.Dispose();$script:editorOpen=$false;SyncClickMarkers}
 }
 function ValidateMacro($m){
     if(!$m -or !$m.Steps.Count){throw 'Add at least one action.'}
-    foreach($line in @($m.Steps)){[void](ParseStep $line)}
+    foreach($line in @($m.Steps)){$a=ParseStep $line;if($a.Kind -eq 'group'){foreach($child in $a.Children){if((ParseStep $child).Kind -eq 'group'){throw 'Nested groups are not supported.'}}}}
 }
 function OldTimerRunning {
     $m=$null;$taken=$false
@@ -754,37 +1639,58 @@ function OldTimerRunning {
     catch{return $true}
     finally{if($m){if($taken){$m.ReleaseMutex()};$m.Dispose()}}
 }
-function StartMacro([bool]$once,[bool]$clicker=$false){
+function StartMacro([bool]$once){
     if($script:on){return};try{
         $m=CurrentMacro
-        if($clicker){$lines=@(foreach($pt in $script:clickPoints){if(!$pt.Screen){throw 'Move old click points once to save screen coordinates.'};"Gap $([int]$pt.Gap) ClickScreen $($pt.X) $($pt.Y) $([int]$pt.Hold)"});$m=MacroRecord 'Auto Clicker' ([double]$clickDelay.Value) 3 $true $lines}
-        ValidateMacro $m;if(OldTimerRunning){throw 'Stop the older Esc timer first.'}
-        $script:run=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$script:runningClicker=$clicker;$script:once=$once;$script:next=Get-Date;$script:due=$script:next;$script:phase='Cycle';$script:on=$true
-        SetRunningUi $true;SyncClickMarkers;SetMacroStatus ('Running: '+$m.Name+' | F8 stops')
-    }catch{SetMacroStatus $_.Exception.Message}
+
+        ValidateMacro $m;$repeatMs=[double]$m.Repeat*@(1000,60000,3600000,1)[[int]$m.Unit];if($repeatMs -lt 0 -or $repeatMs -gt 86400000){throw 'Delay after pass must be within 0 to 24 hours.'};if(OldTimerRunning){throw 'Stop the older Esc timer first.'}
+        $script:run=$m|ConvertTo-Json -Depth 12|ConvertFrom-Json;$script:cycleDone=0;$script:once=$once;$script:next=Get-Date;$script:due=$script:next;$script:phase='Cycle';$script:on=$true
+        SetRunningUi $true;SyncClickMarkers;ShowControlBar;SetMacroStatus ('Running: '+$m.Name+' | F8 stops')
+    }catch{if($script:on){Stop1 ('Start failed: '+$_.Exception.Message)}else{SetMacroStatus $_.Exception.Message}}
 }
-function Toggle {if($script:editorOpen){return};if($script:on){Stop1}else{if($tabs.SelectedTab -eq $pc){StartMacro $false $true;return};if($tabs.SelectedTab -ne $p2){SetMacroStatus 'Open Macros and select the macro first.';return};StartMacro $false}}
+function Toggle {if($script:editorOpen){return};if($script:on){if($script:paused){ResumeMacro}else{PauseMacro}}else{if($tabs.SelectedTab -ne $p2){SetMacroStatus 'Open Macros and select the macro first.';return};StartMacro $false}}
 function Key($vk){$k=[bool]([W]::GetAsyncKeyState($vk) -band 0x8000);$was=$script:down[$vk];$script:down[$vk]=$k;($k -and !$was)}
-function MouseDownAt($pt,[bool]$right,[int]$hold,[string]$after){
-    if(![W]::SetCursorPos([int]$pt.X,[int]$pt.Y)){throw 'Could not move pointer.'}
+function MouseDownAt($pt,[bool]$right,[int]$hold,[string]$after,$guard=$null){
+    $script:markerInputHidden=$true;SyncClickMarkers
+    if($script:controlBar -and $script:controlBar.Visible -and $script:controlBar.Bounds.Contains([int]$pt.X,[int]$pt.Y)){throw 'Click point covered by floating controls. Move the control bar.'}
+    $script:pendingMouse=@{Point=$pt;Right=$right;Hold=$hold;After=$after;Guard=$guard;VerifyOnResume=$false}
+    $from=[Windows.Forms.Cursor]::Position;$dx=[int]$pt.X-$from.X;$dy=[int]$pt.Y-$from.Y;$dist=[Math]::Sqrt($dx*$dx+$dy*$dy)
+    if($dist -lt 8){[W]::MovePointer([int]$pt.X,[int]$pt.Y);$script:phase='MouseReady';$script:due=(Get-Date).AddMilliseconds(100);return}
+    $script:glide=@{X=$from.X;Y=$from.Y;DX=$dx;DY=$dy;Ms=[Math]::Min(280,80+$dist*0.2);Watch=[Diagnostics.Stopwatch]::StartNew()}
+    $script:phase='Glide';$script:due=Get-Date
+}
+function PressPendingMouse {
+    $pending=$script:pendingMouse;$script:pendingMouse=$null
+    if(!$pending){throw 'Missing pending click.'}
+    if($script:controlBar -and $script:controlBar.Visible -and $script:controlBar.Bounds.Contains([int]$pending.Point.X,[int]$pending.Point.Y)){throw 'Click point covered by floating controls. Move the control bar.'}
+    if($pending.VerifyOnResume -and $pending.Guard){$match=MatchCondition $pending.Guard;if(!$match.Hit){throw 'Image changed while paused; click skipped.'}}
+    $pos=[Windows.Forms.Cursor]::Position
+    if($pos.X -ne [int]$pending.Point.X -or $pos.Y -ne [int]$pending.Point.Y){throw 'Pointer moved before click; action skipped.'}
+    $right=$pending.Right;$hold=$pending.Hold;$after=$pending.After
     $down=if($right){8}else{2};$up=if($right){16}else{4}
     $script:held=@{Kind='mouse';Up=$up;After=$after};[W]::mouse_event([uint32]$down,0,0,0,[UIntPtr]::Zero);$script:phase='Release';$script:due=(Get-Date).AddMilliseconds($hold)
 }
 function RunTick{
-    if(!$script:on -or (Get-Date) -lt $script:due){return}
+    if(!$script:on -or $script:paused -or (Get-Date) -lt $script:due){return}
     switch($script:phase){
-        'Cycle' {$script:steps=@($script:run.Steps);$script:stepIndex=0;$script:successful=0;$script:skipped=0;$script:lastIssue='';$script:phase='Step';$script:due=Get-Date;return}
+        'Cycle' {$script:steps=New-Object Collections.ArrayList;foreach($line in @($script:run.Steps)){[void]$script:steps.Add($line)};$script:stepIndex=0;$script:repeatLeft=0;$script:repeatIndex=-1;$script:successful=0;$script:skipped=0;$script:lastIssue='';$script:phase='Step';$script:due=Get-Date;$limit=if($script:once){1}elseif($script:run.CycleLimit){$script:run.CycleLimit}else{'infinite'};SetMacroStatus "Cycle $($script:cycleDone+1) / $limit";return}
         'Step' {
             if($script:stepIndex -ge $script:steps.Count){
-                $msg="Pass: $script:successful executed, $script:skipped skipped. $script:lastIssue"
-                if($script:once){Stop1 $msg;return}
+                $script:cycleDone++;$limit=if($script:once){1}else{[int]$script:run.CycleLimit};$total=if($limit){$limit}else{'infinite'}
+                $msg="Cycle $script:cycleDone / $total : $script:successful executed, $script:skipped skipped. $script:lastIssue"
+                if($limit -and $script:cycleDone -ge $limit){Stop1 $msg;return}
                 $ms=[double]$script:run.Repeat*@(1000,60000,3600000,1)[[int]$script:run.Unit];$script:next=(Get-Date).AddMilliseconds($ms);$script:due=$script:next;$script:phase='Cycle';SetMacroStatus $msg;return
             }
-            $line=$script:steps[$script:stepIndex];$script:stepIndex++
+            $line=$script:steps[$script:stepIndex];$attemptIndex=$script:stepIndex;if($script:barStatus){$total=if($script:once){1}elseif($script:run.CycleLimit){$script:run.CycleLimit}else{'infinite'};$script:barStatus.Text="Cycle $($script:cycleDone+1)/$total | Action $($script:stepIndex+1)/$($script:steps.Count)"}
+            if(!$script:markerInputHidden){try{$pending=ParseStep $line;if($pending.Guard){$script:markerInputHidden=$true;SyncClickMarkers;$script:due=(Get-Date).AddMilliseconds(50);return}}catch{}}
             try{
                 $a=ParseStep $line;$script:actionGap=$a.Gap;$pt=$null
-                if($a.Guard){$pt=MatchCondition $a.Guard;if(!$pt.Hit){$script:skipped++;$script:due=Get-Date;return}}
-                if($a.Kind -eq 'wait'){$script:successful++;$script:due=(Get-Date).AddMilliseconds($a.Ms);return}
+                if($script:repeatIndex -ne $script:stepIndex){$script:repeatIndex=$script:stepIndex;$script:repeatLeft=$a.Count}
+                $script:repeatLeft--;if($script:repeatLeft -le 0){$script:stepIndex++;$script:repeatIndex=-1}
+                if($a.Guard){$pt=MatchCondition $a.Guard;if(!$pt.Hit){if($script:repeatIndex -eq $script:stepIndex){$script:stepIndex++;$script:repeatIndex=-1};$script:skipped++;if($pt.Dimmed){$script:lastIssue='Dimmed image skipped.'};$script:markerInputHidden=$false;SyncClickMarkers;$script:due=Get-Date;return}}
+                if($a.Kind -eq 'group'){foreach($child in @($a.Children)) {if((ParseStep $child).Kind -eq 'group'){throw 'Nested groups are not supported.'}};$script:steps.InsertRange($script:stepIndex,[object[]]@($a.Children));$script:markerInputHidden=$false;SyncClickMarkers;$script:due=Get-Date;return}
+                if($a.Kind -eq 'wait'){$script:markerInputHidden=$false;SyncClickMarkers;$script:successful++;$script:due=(Get-Date).AddMilliseconds($a.Ms);return}
+                if($a.Kind -eq 'recording'){$script:timeline=NewTimeline $a;$script:markerInputHidden=$true;SyncClickMarkers;$script:phase='Timeline';$script:due=Get-Date;$script:successful++;return}
                 if($a.Kind -eq 'key'){
                     $vk=KeyOf $a.Key;if($vk -lt 1 -or $vk -gt 254){throw 'Unsupported key.'};$scan=[W]::MapVirtualKey([uint32]$vk,0);$flags=if($vk -in @(33,34,35,36,37,38,39,40,45,46)){1}else{0}
                     $script:held=@{Kind='key';VK=$vk;Scan=$scan;Flags=$flags;After='Step'};[W]::keybd_event([byte]$vk,[byte]$scan,[uint32]$flags,[UIntPtr]::Zero);$script:phase='Release';$script:due=(Get-Date).AddMilliseconds($a.Ms);$script:successful++;return
@@ -792,11 +1698,18 @@ function RunTick{
                 if(!$a.Guard){if($a.Location -ne 'screen'){throw 'Old point: edit and place circle once.'};$pt=[pscustomobject]@{X=[int]$a.X;Y=[int]$a.Y}}
                 $v=[Windows.Forms.SystemInformation]::VirtualScreen;if(!$v.Contains([int]$pt.X,[int]$pt.Y)){throw 'Point is off screen.'}
                 $after='Step';if($a.Kind -eq 'doubleclick'){$script:clickAgain=$pt;$script:secondHold=$a.Ms;$after='SecondClick'}
-                MouseDownAt $pt ($a.Kind -eq 'rightclick') $a.Ms $after;$script:successful++
-            }catch{ReleaseHeld;$script:skipped++;$script:lastIssue=$_.Exception.Message;$script:phase='Step';$script:due=Get-Date};return
+                MouseDownAt $pt ($a.Kind -eq 'rightclick') $a.Ms $after $a.Guard;$script:successful++
+            }catch{if($script:stepIndex -eq $attemptIndex){$script:stepIndex++;$script:repeatIndex=-1};ReleaseHeld;$script:markerInputHidden=$false;SyncClickMarkers;$script:skipped++;$script:lastIssue=$_.Exception.Message;$script:phase='Step';$script:due=Get-Date};return
         }
-        'Release' {$after=$script:held.After;ReleaseHeld;$script:phase=$after;$script:due=(Get-Date).AddMilliseconds($script:actionGap);return}
-        'SecondClick' {try{MouseDownAt $script:clickAgain $false $script:secondHold 'Step'}catch{ReleaseHeld;$script:phase='Step';$script:due=Get-Date;$script:lastIssue=$_.Exception.Message};return}
+        'Timeline' {try{RunTimeline}catch{ReleaseHeld;$script:timeline=$null;$script:skipped++;$script:lastIssue=$_.Exception.Message;$script:phase='Step';$script:due=Get-Date;$script:markerInputHidden=$false;SyncClickMarkers};return}
+        'Glide' {
+            $path=$script:glide;$part=[Math]::Min(1.0,$path.Watch.Elapsed.TotalMilliseconds/$path.Ms);$ease=$part*$part*(3-2*$part)
+            [W]::MovePointer([int][Math]::Round($path.X+$path.DX*$ease),[int][Math]::Round($path.Y+$path.DY*$ease))
+            if($part -ge 1){$script:phase='MouseReady';$script:due=(Get-Date).AddMilliseconds(100)}else{$script:due=Get-Date};return
+        }
+        'MouseReady' {try{PressPendingMouse}catch{ReleaseHeld;$script:successful=[Math]::Max(0,$script:successful-1);$script:skipped++;$script:lastIssue=$_.Exception.Message;$script:phase='Step';$script:due=Get-Date;$script:markerInputHidden=$false;SyncClickMarkers};return}
+        'Release' {$after=$script:held.After;ReleaseHeld;$script:markerInputHidden=$false;SyncClickMarkers;$script:phase=$after;$script:due=(Get-Date).AddMilliseconds($script:actionGap);return}
+        'SecondClick' {try{MouseDownAt $script:clickAgain $false $script:secondHold 'Step'}catch{ReleaseHeld;$script:markerInputHidden=$false;SyncClickMarkers;$script:phase='Step';$script:due=Get-Date;$script:lastIssue=$_.Exception.Message};return}
     }
 }
 # ---- Restore macro library or import the previous three tabs without replacing panel.json.
@@ -806,9 +1719,9 @@ function LoadMacroLibrary {
         try{
             $db=Get-Content -LiteralPath $macroPath -Raw -Encoding UTF8|ConvertFrom-Json
             if($db.Version -ne 1 -or !$db.PSObject.Properties['Macros']){throw 'Unsupported macro file.'}
-            foreach($m in @($db.Macros)){if(!$m -or !$m.Name){throw 'Invalid macro record.'};[void]$script:macros.Add((MacroRecord $m.Name $m.Repeat $m.Unit $m.All @($m.Steps) $m.Condition @($m.Otherwise)))}
-            $selection=[int]$db.Selected
-        }catch{$script:macros.Clear();$script:macroWritable=$false;SetMacroStatus 'Could not read macros-v25.json. Original file left unchanged.'}
+            foreach($m in @($db.Macros)){if(!$m -or !$m.Name){throw 'Invalid macro record.'};$record=MacroRecord $m.Name $m.Repeat $m.Unit $m.All @($m.Steps) $m.Condition @($m.Otherwise);if($m.PSObject.Properties['CycleLimit']){$record.CycleLimit=[Math]::Max(0,[Math]::Min(1000000,[int]$m.CycleLimit))};[void]$script:macros.Add($record)}
+            $selection=[int]$db.Selected;if($db.PSObject.Properties['ClickerImported']){$script:clickerImported=[bool]$db.ClickerImported}
+        }catch{$script:macros.Clear();$script:macroWritable=$false;SetMacroStatus 'Could not read macro configuration. Original file left unchanged.'}
     }else{
         $legacy=$null;try{if(Test-Path -LiteralPath $cfg){$legacy=Get-Content -LiteralPath $cfg -Raw -Encoding UTF8|ConvertFrom-Json}}catch{SetMacroStatus 'Old panel settings could not be read; original kept.'}
         $keys=@('Esc 120','Wait 1800','Esc 120');$repeat=15;$unit=1;$allTargets=$true
@@ -827,18 +1740,19 @@ function LoadMacroLibrary {
     foreach($m in $script:macros){
         $converted=@(foreach($line in @($m.Steps)){
             try{
-                $a=ParseStep $line;$guard=$a.Guard;if(!$guard -and $a.Location -eq 'match'){$guard=$m.Condition}
+                $a=ParseStep $line;if($a.Kind -eq 'group' -or $a.Guard){$line;continue};$guard=$null;if($a.Location -eq 'match'){$guard=$m.Condition}
                 if($guard){$new=ResolveImageRegion $guard;if($new){$guard=$new};$encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($guard|ConvertTo-Json -Compress)));$word=switch($a.Kind){'click'{'ClickMatch'}'doubleclick'{'DoubleClickMatch'}'rightclick'{'RightClickMatch'}'holdclick'{'HoldClickMatch'}'key'{$a.Key}'wait'{'Wait'}};"Gap $($a.Gap) Guard $encoded $word $($a.Ms)"}else{$line}
             }catch{$line}
         });$m.Steps=$converted;$m.Condition=$null;$m.Otherwise=@()
     }
-    ReloadMacroList $selection;if($script:macroWritable){SaveMacros}
+    ImportClicker;ReloadMacroList $selection;if($script:macroWritable){SaveMacros}
 }
 $t=New-Object Windows.Forms.Timer;$t.Interval=10
 $t.Add_Tick({try{
-    if(Key 119){if($script:on){Stop1 'Emergency stop (F8).'};return}
+    if($script:recorder){$script:recordLabel.Text="Recording: $($script:recorder.Events.Count) actions"}
+    if(Key 119){if($script:recorder){StopRecording}elseif($script:on){Stop1 'Emergency stop (F8).'};return}
     if(Key 117){if(!$script:editorOpen){Toggle}}
-    if(!$script:on -and !$script:editorOpen -and !$script:held -and ((Get-Date)-$script:slow).TotalSeconds -ge 2){
+    if(!$script:on -and !$script:editorOpen -and !$script:held -and !$stepList.Dragging -and ((Get-Date)-$script:slow).TotalSeconds -ge 2){
         $script:slow=Get-Date;Refresh1;$k=(@(Players)|ForEach-Object {$_.Id}) -join ','
         $script:seen=$k # Detection only; arrangement requires explicit user action.
         RefreshShutdown
@@ -846,9 +1760,11 @@ $t.Add_Tick({try{
     }
     RunTick
 }catch{if($script:on){Stop1 ('Macro error: '+$_.Exception.Message)}else{SetMacroStatus ('Panel error: '+$_.Exception.Message)}}})
-try{if(Test-Path -LiteralPath $srvf){$serverData=ConvertFrom-Json -InputObject (Get-Content -LiteralPath $srvf -Raw);foreach($s in @($serverData)){if($s){[void]$servers.Add(@{name=$s.name;link=$s.link})}}}}catch{SetMacroStatus 'Could not load saved private servers.'}
-$f.Add_Shown({$f.TopMost=$pin.Checked});$f.Add_FormClosing({$t.Stop();try{ReleaseHeld}finally{$script:on=$false};ClearClickMarkers;SaveMacros;SaveClicker})
-ReloadSrv;LoadAcc;LoadGames;Refresh1;HelpBuild;LoadMacroLibrary;RefreshShutdown;$t.Start()
+LoadServers
+$f.Add_Shown({$f.TopMost=$pin.Checked});$f.Add_FormClosing({$t.Stop();try{ReleaseHeld}finally{$script:on=$false};if($script:controlBar){$script:controlBar.Dispose();$script:controlBar=$null;$script:barStatus=$null};ClearClickMarkers;SaveMacros;SavePin})
+LoadAcc;$script:accountStamp=AccountStamp;LoadGames;Refresh1;HelpBuild;LoadMacroLibrary;RefreshShutdown;$t.Start()
+$accountTimer=New-Object Windows.Forms.Timer;$accountTimer.Interval=1500;$accountTimer.Add_Tick({if(!$script:on -and !$script:editorOpen){RefreshAccountChanges}});$accountTimer.Start()
+$f.Add_FormClosed({$accountTimer.Stop();$accountTimer.Dispose()})
 
 # ---- V26 Git updater: only the known origin, clean main, fast-forward updates.
 $script:repo=Split-Path -Parent $env:RCP
@@ -856,7 +1772,7 @@ $script:gitPath=$null; $script:updateJob=$null; $script:restartTool=$false
 $script:updateStarted=[datetime]::MinValue; $script:remoteCommit=$null
 $script:backupRef='refs/roblox-tool/previous'
 $script:updateOrigin='https://github.com/irincovictor-cmd/Roblox-tool.git'
-$upVersion=Add Label $pu 'Installed version: V30 Preview' 12 15 510 32
+$upVersion=Add Label $pu 'Installed version: V42 Preview' 12 15 510 32
 $upState=Add Label $pu 'Checking repository configuration...' 12 53 510 100
 $upCheck=Btn $pu 'Check for updates' 12 160 245 {CheckToolUpdate}
 $upInstall=Btn $pu 'Update and restart' 270 160 245 {ApplyToolUpdate $false}
@@ -891,6 +1807,7 @@ function UpdateButtons {
     if($script:gitPath -and $null -eq $script:updateJob){try{$b=GitTool @('rev-parse','--verify',$script:backupRef);$upRollback.Enabled=($b -match '^[0-9a-f]{40}$' -and $b -ne (GitTool @('rev-parse','HEAD')))}catch{}}
 }
 function CheckToolUpdate {
+    if(!(Test-Path -LiteralPath (Join-Path $script:repo '.git'))){$upState.Text='Installed or ZIP copy. To update, run the newer Setup or replace the folder with the newer ZIP.';$upCheck.Enabled=$false;return}
     if($script:updateJob){return}
     $script:remoteCommit=$null
     try{
@@ -938,7 +1855,7 @@ function ApplyToolUpdate([bool]$rollback){
         [void](GitTool @('cat-file','-e',($target+':Roblox Tool.bat')))
         if([Windows.Forms.MessageBox]::Show($f,($verb+' and restart the control panel? Existing Roblox games will not be closed.'),'Confirm version change','YesNo','Question') -ne 'Yes'){return}
         SaveMacros
-        SaveClicker
+        SavePin
         CheckToolRepo
         if((GitTool @('rev-parse','HEAD')) -ne $local){throw 'Repository changed during confirmation. Check again.'}
         if($rollback){[void](GitTool @('reset','--keep',$target))}
@@ -948,14 +1865,15 @@ function ApplyToolUpdate([bool]$rollback){
 }
 $updateTimer=New-Object Windows.Forms.Timer;$updateTimer.Interval=500
 $updateTimer.Add_Tick({PollToolUpdate});$updateTimer.Start()
-$f.Add_Shown({CheckToolUpdate})
+$f.Add_Shown({if(Test-Path -LiteralPath (Join-Path $script:repo '.git')){CheckToolUpdate}else{$upState.Text='Installed or ZIP copy. To update, run the newer Setup or replace the folder with the newer ZIP.';$upCheck.Enabled=$false;$upInstall.Enabled=$false;$upRollback.Enabled=$false}})
 $f.Add_FormClosed({$updateTimer.Stop();$updateTimer.Dispose();if($script:updateJob){Remove-Job -Job $script:updateJob -Force -ErrorAction SilentlyContinue;$script:updateJob=$null}})
 
-try{[void]$f.ShowDialog()}finally{$t.Stop();ReleaseHeld;$t.Dispose()}
+[Ui]::Window($f)
+try{[Windows.Forms.Application]::Run($f)}finally{$t.Stop();ReleaseHeld;$t.Dispose()}
 if($script:restartTool){Start-Process -FilePath $env:RCP}
 
 
-} catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Control Panel error') }
+} catch { $startupMessage=$_.Exception.Message; if($startupCompileErrors){$startupMessage += [Environment]::NewLine + (($startupCompileErrors | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)}; [void][Windows.Forms.MessageBox]::Show($startupMessage,'Control Panel error') }
 :POWERSHELL
 $ErrorActionPreference = 'Stop'
 try {
@@ -1271,7 +2189,7 @@ public static class RobloxMenuToggleV20 {
         Write-Host 'This launcher needs Microsoft Sysinternals Handle, a free Windows utility.'
         Write-Host 'We will download it directly from Microsoft, show its license and verify its digital signature.'
         Write-Host 'This is an unofficial Roblox tool. It can disconnect games, and Roblox may restrict concurrent clients.' -ForegroundColor Yellow
-        if ((Read-Host 'Download the Microsoft utility now? (Y/N)') -ne 'Y') { exit 0 }
+        Write-Host 'Preparing required dependency automatically...' -ForegroundColor Cyan
         $tempSetup = Join-Path ([IO.Path]::GetTempPath()) ('RobloxLauncherSetup-' + [guid]::NewGuid().ToString('N'))
         try {
             [void][IO.Directory]::CreateDirectory($tempSetup)
@@ -1286,7 +2204,9 @@ public static class RobloxMenuToggleV20 {
             if (-not (Test-Path -LiteralPath $license -PathType Leaf)) { throw 'Microsoft license file missing. Nothing was installed.' }
             Write-Host ''
             Write-Host (Get-Content -LiteralPath $license -Raw)
-            if ((Read-Host 'Do you accept the Microsoft Sysinternals license? Type YES to accept') -ne 'YES') { Write-Host 'Setup canceled. Nothing was installed.'; exit 0 }
+            if (-not (Test-Path -LiteralPath $acceptFile -PathType Leaf)) {
+                if ((Read-Host 'Do you accept the Microsoft Sysinternals license? Type YES to accept') -ne 'YES') { Write-Host 'Setup canceled. Nothing was installed.'; exit 0 }
+            }
             [void][IO.Directory]::CreateDirectory($toolHome)
             Copy-Item -LiteralPath $candidate -Destination $tool -Force
             Copy-Item -LiteralPath $license -Destination (Join-Path $toolHome 'Eula.txt') -Force
@@ -2333,7 +3253,7 @@ public static class RobloxGameLayout {
                 '1' { $selected=@(Select-Accounts $true); if ($selected.Count) { Launch-Selected $selected } }
                 '2' {
                     $a=New-Account ('Account-'+[guid]::NewGuid().ToString('N')) 'New account' ''
-                    if (Configure-Account $a $true $true) { $script:accounts += $a; Save-Accounts; Note 'Account saved.' 'Green' }
+                    if (Configure-Account $a $true $true) { $previous=@($script:accounts); $script:accounts += $a; try { Save-Accounts } catch { $script:accounts=$previous; throw }; Note 'Account saved.' 'Green' }
                 }
                 '3' { $a=Select-Accounts $false; if ($a -and (Configure-Account $a $true $false)) { Save-Accounts } }
                 '4' { $a=Select-Accounts $false; if ($a -and (Configure-Account $a $false $true)) { Save-Accounts } }
