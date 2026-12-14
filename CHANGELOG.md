@@ -1,3 +1,11 @@
+## V44 Preview
+- Standalone Windows x64 portable executable with embedded V43 engine; no BAT file to launch manually.
+- Per-user setup and uninstall, desktop and Start menu shortcuts, no install elevation.
+- Dashboard runs without a visible PowerShell console or routine startup questions.
+- Manage Accounts no longer asks to disconnect running games. New batches retain a single confirmation when games would be closed.
+- V43 macro schema, RAM optimization and cleanup retained. First-run dependency consent, UAC and sign-in remain explicit.
+- Executables unsigned; cross-compiled and vetted on Linux, Windows runtime untested.
+
 ## V43 Preview
 - Load action-list thumbnails on demand; cap the cache at 128 entries and dispose evicted bitmaps.
 - Use an independent macro library (schema 2) and screenshot directory; retain older files for rollback.

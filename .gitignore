@@ -10,3 +10,6 @@
 RobloxDualLauncher/
 Tools/
 snips/
+snips-*/
+RobloxToolRuntime/
+/dist/
