@@ -112,13 +112,22 @@ public sealed class ClickMarker : System.Windows.Forms.Form {
  }
 }
 public sealed class MacroRow : IDisposable {
- public string Line, Caption; public Image Thumb;
- static readonly Dictionary<string,Bitmap> cache=new Dictionary<string,Bitmap>();
+ public string Line, Caption;
+ readonly string path; readonly bool mark; readonly int x,y;
+ const int CacheLimit=128;
+ sealed class Entry { public Bitmap Image; public LinkedListNode<string> Node; }
+ static readonly Dictionary<string,Entry> cache=new Dictionary<string,Entry>();
+ static readonly LinkedList<string> recent=new LinkedList<string>();
  public MacroRow(string line,string caption,string path,bool mark,int x,int y){
-  Line=line; Caption=caption; if(String.IsNullOrEmpty(path))return;
-  string key=path+"|"+mark+"|"+x+"|"+y; Bitmap ready; if(cache.TryGetValue(key,out ready)){Thumb=ready;return;}
+  Line=line; Caption=caption; this.path=path; this.mark=mark; this.x=x; this.y=y;
+ }
+ public Image Thumb { get {
+  if(String.IsNullOrEmpty(path))return null;
+  string key=path+"|"+mark+"|"+x+"|"+y; Entry ready;
+  if(cache.TryGetValue(key,out ready)){recent.Remove(ready.Node);recent.AddFirst(ready.Node);return ready.Image;}
+  Bitmap b=null;
   try{using(var i=Image.FromFile(path)){
-   var b=new Bitmap(72,44); using(var g=Graphics.FromImage(b)){
+   b=new Bitmap(72,44); using(var g=Graphics.FromImage(b)){
     g.Clear(Color.FromArgb(70,74,86));
     float k=Math.Min(70f/i.Width,42f/i.Height), w=i.Width*k, h=i.Height*k, left=(72-w)/2, top=(44-h)/2;
     g.DrawImage(i,left,top,w,h);
@@ -130,11 +139,13 @@ public sealed class MacroRow : IDisposable {
      using(var red=new Pen(Color.Red,2)){g.DrawEllipse(red,cx-6,cy-6,12,12);g.FillEllipse(Brushes.Red,cx-1.5f,cy-1.5f,3,3);}
     }
    }
-   Thumb=b; cache[key]=b;
-  }}catch{}
- }
+   while(cache.Count>=CacheLimit){var old=recent.Last;var victim=cache[old.Value];cache.Remove(old.Value);recent.RemoveLast();victim.Image.Dispose();}
+   var entry=new Entry{Image=b,Node=recent.AddFirst(key)};cache.Add(key,entry);b=null;return entry.Image;
+  }}catch{return null;}finally{if(b!=null)b.Dispose();}
+ }}
+ public static void ClearCache(){foreach(var e in cache.Values)e.Image.Dispose();cache.Clear();recent.Clear();}
  public override string ToString(){return Caption;}
- public void Dispose(){Thumb=null;}
+ public void Dispose(){}
 }
 // Fully self-painted, double-buffered list: rows are never erased on screen, so dragging cannot flicker.
 public sealed class MacroList : SWF.Control {
@@ -282,7 +293,7 @@ public sealed class MacroList : SWF.Control {
   var color=Enabled?ForeColor:Color.FromArgb(130,135,145);
   var centre=SWF.TextFormatFlags.VerticalCenter|SWF.TextFormatFlags.NoPrefix;
   SWF.TextRenderer.DrawText(g,number.ToString("00"),Font,new Rectangle(2,y+3,26,ItemHeight-6),color,centre);
-  if(row.Thumb!=null)g.DrawImage(row.Thumb,28,y+2,72,44);
+  var thumb=row.Thumb;if(thumb!=null)g.DrawImage(thumb,28,y+2,72,44);
   int right=extra>0?44:4;
   SWF.TextRenderer.DrawText(g,row.Caption,Font,new Rectangle(108,y+2,Math.Max(1,width-108-right),ItemHeight-4),color,centre|SWF.TextFormatFlags.EndEllipsis|SWF.TextFormatFlags.WordBreak);
   if(extra>0){g.FillRectangle(Brushes.Gold,width-42,y+13,36,22);SWF.TextRenderer.DrawText(g,"+"+extra,Font,new Rectangle(width-42,y+13,36,22),Color.Black,centre|SWF.TextFormatFlags.HorizontalCenter);}
@@ -528,7 +539,7 @@ public sealed class InputRecorder : IDisposable {
 $created=$false;$panelMutex=New-Object Threading.Mutex($true,'Local\RobloxControlPanelV22',[ref]$created)
 if(!$created){$panelMutex.Dispose();[void][Windows.Forms.MessageBox]::Show('Control Panel is already open.','Roblox Control Panel');return}
 $sid=(Get-Process -Id $PID).SessionId
-$data=Join-Path $env:LOCALAPPDATA 'RobloxDualLauncher'; [void][IO.Directory]::CreateDirectory("$data\snips")
+$data=Join-Path $env:LOCALAPPDATA 'RobloxDualLauncher'; $snipPath=Join-Path $data 'snips-v43'; [void][IO.Directory]::CreateDirectory($snipPath)
 $bat=$env:RCP
 $cfg="$data\panel.json"; $srvf="$data\panel-servers.json"; $sdf="$data\panel-shutdown.txt"
 $script:on=$false; $script:mode=0; $script:next=Get-Date; $script:down=@{}; $script:cap=$false; $script:rgn=$null
@@ -614,7 +625,7 @@ function PanelError([string]$message){$status.Text=$message;[void](PanelMessage 
 function Num($p,$x,$y,$min,$max,$val,$dec=0) { $n=New-Object CompactNumber;$n.SetBounds($x,$y,90,28);$p.Controls.Add($n); $n.DecimalPlaces=$dec; $n.Minimum=$min; $n.Maximum=$max; $n.Value=$val; $n }
 $side=Add Panel $f '' 0 0 148 672;$side.BackColor=[Ui]::Surface
 $brand=Add Label $side 'Roblox Tool' 14 14 130 26;$brand.Font=New-Object Drawing.Font('Segoe UI Semibold',12)
-$ver=Add Label $side 'V42 Preview' 15 40 120 20;$ver.ForeColor=[Ui]::Muted
+$ver=Add Label $side 'V43 Preview' 15 40 120 20;$ver.ForeColor=[Ui]::Muted
 $pageTitle=Add Label $f 'Play' 164 10 520 32;$pageTitle.Font=New-Object Drawing.Font('Segoe UI Semibold',15)
 $pageHost=Add Panel $f '' 156 48 544 570
 $tabs=Add TabControl $pageHost '' -4 -5 552 580;$tabs.Font=New-Object Drawing.Font('Segoe UI',9)
@@ -662,12 +673,12 @@ $windowHint=Add Label $p1 '' 10 359 520 50
 Btn $p1 'Refresh games' 10 414 160 {Refresh1} | Out-Null
 
 # ---- Unified macro workspace (one editor for clicks, keys and image conditions)
-$macroPath=Join-Path $data 'macros-v37.json'
+$macroPath=Join-Path $data 'macros-v43.json'
 $script:clickerImported=$false
 $oldMacroPath=Join-Path $data 'macros-v22.json'
-if(!(Test-Path $macroPath)){foreach($old in @((Join-Path $data 'macros-v36.json'),(Join-Path $data 'macros-v35.json'),(Join-Path $data 'macros-v28.json'),(Join-Path $data 'macros-v25.json'),$oldMacroPath)){if(Test-Path $old){Copy-Item -LiteralPath $old -Destination $macroPath;break}}}
+if(!(Test-Path $macroPath)){foreach($old in @((Join-Path $data 'macros-v37.json'),(Join-Path $data 'macros-v36.json'),(Join-Path $data 'macros-v35.json'),(Join-Path $data 'macros-v28.json'),(Join-Path $data 'macros-v25.json'),$oldMacroPath)){if(Test-Path $old){Copy-Item -LiteralPath $old -Destination $macroPath;break}}}
 $script:macros=New-Object Collections.ArrayList
-$script:editing=$false; $script:editorOpen=$false; $script:macroWritable=$true; $script:conditionBranch=0
+$script:editing=$false; $script:editorOpen=$false; $script:macroWritable=$true; $script:macroSaveOk=$false; $script:conditionBranch=0
 $script:on=$false; $script:run=$null; $script:held=$null; $script:due=[datetime]::MinValue
 $script:phase='Idle'; $script:next=[datetime]::MinValue;$script:paused=$false;$script:pauseMs=0;$script:controlBar=$null;$script:barStatus=$null
 $script:targets=@(); $script:targetIndex=0; $script:steps=@(); $script:stepIndex=0
@@ -678,12 +689,14 @@ function MacroRecord($name,$repeat=1000,$unit=3,$targetAll=$true,$steps=@(),$con
 }
 function SetMacroStatus([string]$message) { $status.Text=$message; if($macroStatus){$macroStatus.Text=$message};if($script:barStatus){$script:barStatus.Text=$message} }
 function SaveMacros {
+    $script:macroSaveOk=$false
     if(!$script:macroWritable){ SetMacroStatus 'Macro file could not be read. Original kept; changes are not saved.'; return }
     try {
         $tmp=$macroPath+'.tmp'
-        $obj=[pscustomobject]@{Version=1; ClickerImported=$script:clickerImported; Selected=$macroPick.SelectedIndex; Macros=@($script:macros.ToArray())}
+        $obj=[pscustomobject]@{Version=2; ClickerImported=$script:clickerImported; Selected=$macroPick.SelectedIndex; Macros=@($script:macros.ToArray())}
         [IO.File]::WriteAllText($tmp,($obj|ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
         if([IO.File]::Exists($macroPath)){ [IO.File]::Replace($tmp,$macroPath,($macroPath+'.bak')) } else { [IO.File]::Move($tmp,$macroPath) }
+        $script:macroSaveOk=$true
     } catch { SetMacroStatus ('Could not save macros: '+$_.Exception.Message) }
 }
 function CurrentMacro { $i=$macroPick.SelectedIndex; if($i -ge 0 -and $i -lt $script:macros.Count){return $script:macros[$i]} }
@@ -757,8 +770,45 @@ function ParseStep([string]$line) {
     if([double]::IsNaN($ms) -or [double]::IsInfinity($ms) -or $ms -lt 1 -or $ms -gt 86400000){throw 'Duration must be between 1 ms and 24 hours.'}
     [pscustomobject]@{Kind=$kind; Key=$key; Ms=[int]$ms; Count=1; Gap=10; Location=$loc; X=$x; Y=$y}
 }
-function DescribeStep([string]$line){
-    try{$a=ParseStep $line
+# Only V43-owned screenshots are eligible for removal. Older versions keep their own folder.
+function AddSnipReference($keep,[string]$path){
+    if(!$path){return}
+    if([IO.Path]::IsPathRooted($path)){[void]$keep.Add([IO.Path]::GetFullPath($path))}
+}
+function AddStepSnipReferences($keep,[string]$line,[int]$depth=0){
+    if($depth -gt 1){throw 'Unsupported nested group; skip cleanup.'}
+    $a=ParseStep $line
+    if($a.Thumb){AddSnipReference $keep ([string]$a.Thumb)}
+    if($a.Guard){AddSnipReference $keep ([string]$a.Guard.Png)}
+    if($a.Kind -eq 'recording'){foreach($ev in $a.Events){AddSnipReference $keep ([string]$ev.T)}}
+    if($a.Kind -eq 'group'){foreach($child in $a.Children){AddStepSnipReferences $keep $child ($depth+1)}}
+}
+function RemoveUnusedSnips {
+    if(!$script:macroWritable -or !$script:macroSaveOk -or $script:on -or $script:editorOpen){return}
+    try{
+        $folder=Get-Item -LiteralPath $snipPath -ErrorAction Stop
+        if($folder.Attributes -band [IO.FileAttributes]::ReparsePoint){return}
+        $keep=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach($source in @($macroPath,($macroPath+'.bak'))){
+            if(!(Test-Path -LiteralPath $source -PathType Leaf)){if($source -eq $macroPath){throw 'Missing current macro file.'};continue}
+            $doc=Get-Content -LiteralPath $source -Raw -Encoding UTF8|ConvertFrom-Json -ErrorAction Stop
+            if($doc.Version -notin @(1,2) -or !$doc.PSObject.Properties['Macros']){throw 'Unsupported macro file; skip cleanup.'}
+            foreach($m in @($doc.Macros)){
+                if(!$m -or !$m.PSObject.Properties['Steps']){throw 'Invalid macro; skip cleanup.'}
+                if($m.Condition){AddSnipReference $keep ([string]$m.Condition.Png)}
+                foreach($line in @($m.Steps)+@($m.Otherwise)){if($line){AddStepSnipReferences $keep ([string]$line)}}
+            }
+        }
+        $cutoff=[DateTime]::UtcNow.AddHours(-24)
+        foreach($file in Get-ChildItem -LiteralPath $snipPath -File -Filter '*.png' -ErrorAction Stop){
+            if($file.Name -notmatch '^[0-9a-fA-F]{32}\.png$' -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.LastWriteTimeUtc -ge $cutoff -or $keep.Contains($file.FullName)){continue}
+            Remove-Item -LiteralPath $file.FullName -ErrorAction SilentlyContinue
+        }
+    }catch{# If references cannot be verified, leave screenshots untouched.
+    }
+}
+function DescribeStep([string]$line,$parsed=$null){
+    try{$a=if($parsed){$parsed}else{ParseStep $line}
         if($a.Kind -eq 'group'){return "Detect image $($a.Guard.Threshold)% | $($a.Children.Count) conditional actions"}
         if($a.Kind -eq 'wait'){return "Wait $($a.Ms) ms"}
         if($a.Kind -eq 'recording'){return "$($a.Name) | $($a.Events.Count) inputs | $([Math]::Round($a.Ms/1000,1)) s | $($a.Count)x | wait $($a.Gap) ms"}
@@ -768,8 +818,8 @@ function DescribeStep([string]$line){
 }
 function FillActionList($control,$lines){
     $control.BeginUpdate();$control.ClearRows();foreach($line in @($lines)){
-        $png='';$mark=$false;$mx=0;$my=0;try{$a=ParseStep $line;if($a.Guard){$png=[string]$a.Guard.Png}elseif($a.Thumb){$png=[string]$a.Thumb;if($a.Location -in @('screen','recording')){$mark=$true;$mx=[int]$a.X;$my=[int]$a.Y}}}catch{}
-        [void]$control.Items.Add([MacroRow]::new([string]$line,(DescribeStep $line),$png,$mark,$mx,$my))
+        $png='';$mark=$false;$mx=0;$my=0;$a=$null;try{$a=ParseStep $line;if($a.Guard){$png=[string]$a.Guard.Png}elseif($a.Thumb){$png=[string]$a.Thumb;if($a.Location -in @('screen','recording')){$mark=$true;$mx=[int]$a.X;$my=[int]$a.Y}}}catch{}
+        [void]$control.Items.Add([MacroRow]::new([string]$line,(DescribeStep $line $a),$png,$mark,$mx,$my))
     }
     $control.EndUpdate()
 }
@@ -816,7 +866,7 @@ function CaptureActionImage($dialog){
     $wasEditor=$script:editorOpen;$script:editorOpen=$true;$hidden=@(HideEditorChain $dialog);$f.Hide()
     try{
         Start-Sleep -Milliseconds 150;$z=CaptureRegion $false;Start-Sleep -Milliseconds 150;if(!$z){return}
-        $png=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$z.X,$z.Y,$z.W,$z.H)
+        $png=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$z.X,$z.Y,$z.W,$z.H)
         [pscustomobject]@{Png=$png;ScreenX=[int]$z.X;ScreenY=[int]$z.Y;W=$z.W;H=$z.H;Threshold=90;NeedsCapture=$false}
     }catch{[void](PanelMessage $_.Exception.Message 'Capture failed')}finally{$script:editorOpen=$wasEditor;$f.Show();$f.TopMost=$pin.Checked;RestoreEditorChain $hidden}
 }
@@ -1044,7 +1094,7 @@ function StartRecording {
         }
         $script:recordLabel.Text='Recording: 0 actions';$script:recordBar.Location=$f.Location
         $f.Hide();$script:recordBar.Show()
-        $script:recorder=[InputRecorder]::new("$data\snips",$script:recordBar);$script:recorder.Start()
+        $script:recorder=[InputRecorder]::new($snipPath,$script:recordBar);$script:recorder.Start()
     }catch{$script:recorder=$null;$script:editorOpen=$false;RestoreDashboard;PanelError ('Could not start recording: '+$_.Exception.Message)}
 }
 function StopRecording {
@@ -1140,7 +1190,7 @@ function ImportClicker {
     }catch{SetMacroStatus ('Could not import old click points: '+$_.Exception.Message)}
 }
 function CapturePointThumb([int]$x,[int]$y){
-    try{$v=[Windows.Forms.SystemInformation]::VirtualScreen;if(!$v.Contains($x,$y)){return};$r=[Drawing.Rectangle]::Intersect($v,[Drawing.Rectangle]::new($x-48,$y-32,96,64));$png=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$r.X,$r.Y,$r.Width,$r.Height);return $png}catch{return}
+    try{$v=[Windows.Forms.SystemInformation]::VirtualScreen;if(!$v.Contains($x,$y)){return};$r=[Drawing.Rectangle]::Intersect($v,[Drawing.Rectangle]::new($x-48,$y-32,96,64));$png=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');[Img]::Save($png,$r.X,$r.Y,$r.Width,$r.Height);return $png}catch{return}
 }
 function DragClickPoint($initial=$null) {
     $wasEditor=$script:editorOpen;$script:editorOpen=$true;$f.Hide();$o=$null;$confirm=$null;$positionTimer=$null
@@ -1526,7 +1576,7 @@ function PortableLine([string]$line,[bool]$import,[int]$depth=0){
         if($import){
             if(!$g.PSObject.Properties['ImageBytes']){throw 'Missing image data.'}
             $bytes=[Convert]::FromBase64String([string]$g.ImageBytes);if($bytes.Length -gt 10485760 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid PNG image.'}
-            $target=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($target,$bytes);$g.Png=$target;$g.PSObject.Properties.Remove('ImageBytes')
+            $target=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($target,$bytes);$g.Png=$target;$g.PSObject.Properties.Remove('ImageBytes')
         }else{
             if(!(Test-Path -LiteralPath $g.Png -PathType Leaf)){throw 'A captured image is missing.'};$bytes=[IO.File]::ReadAllBytes([string]$g.Png);if($bytes.Length -gt 10485760){throw 'Captured image too large.'};$g|Add-Member NoteProperty ImageBytes ([Convert]::ToBase64String($bytes)) -Force;$g.Png=''
         }
@@ -1538,14 +1588,14 @@ function PortableLine([string]$line,[bool]$import,[int]$depth=0){
         foreach($ev in $a.Events){
             $source=[string]$ev.T;$ev.T=''
             if($import){
-                if($source.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($source.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$ev.T=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($ev.T,$bytes)}
+                if($source.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($source.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$ev.T=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($ev.T,$bytes)}
             }elseif($source -and (Test-Path -LiteralPath $source -PathType Leaf)){$bytes=[IO.File]::ReadAllBytes($source);if($bytes.Length -le 1048576){$ev.T='embedded:'+[Convert]::ToBase64String($bytes)}}
         }
         return (RecordingLine $a)
     }
     if($a.Thumb -and $a.Location -eq 'screen'){
         $thumb='';if($import){
-            if($a.Thumb.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($a.Thumb.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$thumb=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($thumb,$bytes)}
+            if($a.Thumb.StartsWith('embedded:')){$bytes=[Convert]::FromBase64String($a.Thumb.Substring(9));if($bytes.Length -gt 1048576 -or $bytes.Length -lt 8 -or $bytes[0] -ne 137 -or $bytes[1] -ne 80 -or $bytes[2] -ne 78 -or $bytes[3] -ne 71){throw 'Invalid thumbnail.'};$thumb=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');[IO.File]::WriteAllBytes($thumb,$bytes)}
         }elseif(Test-Path -LiteralPath $a.Thumb -PathType Leaf){$bytes=[IO.File]::ReadAllBytes([string]$a.Thumb);if($bytes.Length -le 1048576){$thumb='embedded:'+ [Convert]::ToBase64String($bytes)}}
         return (PointLine $a $thumb)
     }
@@ -1594,7 +1644,7 @@ function ApplyLayoutLines($lines,$items,$dialog,[string]$prefix=''){
             }
             $children=@();if($a.Kind -eq 'group'){$children=@(ApplyLayoutLines $a.Children $items $dialog $id)};GuardLine $a $g $children
         }elseif($a.Location -eq 'screen' -and $items["$id-click"]){$circle=$items["$id-click"];$r=$circle.Area;$a.X=$r.X+[int]($r.Width/2);$a.Y=$r.Y+[int]($r.Height/2);$thumb=$a.Thumb
-            if(!$thumb -or $r -ne $circle.Original){$newThumb=Join-Path "$data\snips" ([guid]::NewGuid().ToString('N')+'.png');$dialog.SavePointThumb($circle.Id,$newThumb);if(Test-Path -LiteralPath $newThumb){$thumb=$newThumb}}
+            if(!$thumb -or $r -ne $circle.Original){$newThumb=Join-Path $snipPath ([guid]::NewGuid().ToString('N')+'.png');$dialog.SavePointThumb($circle.Id,$newThumb);if(Test-Path -LiteralPath $newThumb){$thumb=$newThumb}}
             PointLine $a $thumb
         }else{$line}
     }
@@ -1718,7 +1768,7 @@ function LoadMacroLibrary {
     if(Test-Path -LiteralPath $macroPath){
         try{
             $db=Get-Content -LiteralPath $macroPath -Raw -Encoding UTF8|ConvertFrom-Json
-            if($db.Version -ne 1 -or !$db.PSObject.Properties['Macros']){throw 'Unsupported macro file.'}
+            if($db.Version -notin @(1,2) -or !$db.PSObject.Properties['Macros']){throw 'Unsupported macro file.'}
             foreach($m in @($db.Macros)){if(!$m -or !$m.Name){throw 'Invalid macro record.'};$record=MacroRecord $m.Name $m.Repeat $m.Unit $m.All @($m.Steps) $m.Condition @($m.Otherwise);if($m.PSObject.Properties['CycleLimit']){$record.CycleLimit=[Math]::Max(0,[Math]::Min(1000000,[int]$m.CycleLimit))};[void]$script:macros.Add($record)}
             $selection=[int]$db.Selected;if($db.PSObject.Properties['ClickerImported']){$script:clickerImported=[bool]$db.ClickerImported}
         }catch{$script:macros.Clear();$script:macroWritable=$false;SetMacroStatus 'Could not read macro configuration. Original file left unchanged.'}
@@ -1772,7 +1822,7 @@ $script:gitPath=$null; $script:updateJob=$null; $script:restartTool=$false
 $script:updateStarted=[datetime]::MinValue; $script:remoteCommit=$null
 $script:backupRef='refs/roblox-tool/previous'
 $script:updateOrigin='https://github.com/irincovictor-cmd/Roblox-tool.git'
-$upVersion=Add Label $pu 'Installed version: V42 Preview' 12 15 510 32
+$upVersion=Add Label $pu 'Installed version: V43 Preview' 12 15 510 32
 $upState=Add Label $pu 'Checking repository configuration...' 12 53 510 100
 $upCheck=Btn $pu 'Check for updates' 12 160 245 {CheckToolUpdate}
 $upInstall=Btn $pu 'Update and restart' 270 160 245 {ApplyToolUpdate $false}
@@ -1853,8 +1903,10 @@ function ApplyToolUpdate([bool]$rollback){
         else{$target=$script:remoteCommit;if(!$target -or $target -ne (GitTool @('rev-parse','refs/remotes/origin/main'))){throw 'Check for updates again.'};[void](GitTool @('merge-base','--is-ancestor',$local,$target));$verb='Install update'}
         if($target -notmatch '^[0-9a-f]{40}$' -or $target -eq $local){throw 'No different version selected.'}
         [void](GitTool @('cat-file','-e',($target+':Roblox Tool.bat')))
-        if([Windows.Forms.MessageBox]::Show($f,($verb+' and restart the control panel? Existing Roblox games will not be closed.'),'Confirm version change','YesNo','Question') -ne 'Yes'){return}
+        $versionNote=if($rollback){' Older versions use their own saved macro library; V43 edits stay in macros-v43.json.'}else{''}
+        if([Windows.Forms.MessageBox]::Show($f,($verb+' and restart the control panel? Existing Roblox games will not be closed.'+$versionNote),'Confirm version change','YesNo','Question') -ne 'Yes'){return}
         SaveMacros
+        if(!$script:macroSaveOk){throw 'Macro save failed. Version change cancelled.'}
         SavePin
         CheckToolRepo
         if((GitTool @('rev-parse','HEAD')) -ne $local){throw 'Repository changed during confirmation. Check again.'}
@@ -1869,7 +1921,7 @@ $f.Add_Shown({if(Test-Path -LiteralPath (Join-Path $script:repo '.git')){CheckTo
 $f.Add_FormClosed({$updateTimer.Stop();$updateTimer.Dispose();if($script:updateJob){Remove-Job -Job $script:updateJob -Force -ErrorAction SilentlyContinue;$script:updateJob=$null}})
 
 [Ui]::Window($f)
-try{[Windows.Forms.Application]::Run($f)}finally{$t.Stop();ReleaseHeld;$t.Dispose()}
+try{[Windows.Forms.Application]::Run($f)}finally{$t.Stop();ReleaseHeld;$t.Dispose();[MacroRow]::ClearCache();RemoveUnusedSnips}
 if($script:restartTool){Start-Process -FilePath $env:RCP}
 
 

@@ -1,6 +1,6 @@
-# Roblox Tool V42 Preview
+# Roblox Tool V43 Preview
 
-**Install:** run `RobloxTool-V42-Setup.exe`, then open **Roblox Tool** from the desktop or Start menu. No administrator rights needed to install. The installer is unsigned, so Windows SmartScreen may warn you (More info, then Run anyway, only if you got the file from a source you trust).
+**Install:** this preview is portable only; no Setup.exe is included.
 
 **Portable:** extract the ZIP and run `Roblox Tool.bat`. Windows 10/11. Close older versions first. Use only where automation is permitted.
 
@@ -29,4 +29,4 @@ Macro exports are ZIP files containing macro.json with embedded PNG images and c
 ## Running
 Start or Run once hides the dashboard and displays a floating Pause/Stop control at the current dashboard top-left (adjusted only to keep it on screen). Resume uses the dashboard’s latest position. Pause returns to the dashboard and enables Resume. F6 starts/pauses/resumes; F8 stops. A paused hold is released and counted as completed; an unsent click resumes from the pending point and rechecks its image if applicable. Move the floating bar away from targets; covered points/regions are skipped.
 
-Settings are copied from macros-v36.json into macros-v37.json on first launch; prior files are retained. Windows runtime, PowerShell parsing, and C# compilation could not be tested in this Linux environment. For V42, the PowerShell parsed and the C# compiled under PowerShell 7 and Mono on Linux; nothing has been run on Windows. Treat it as a preview.
+On first launch, V43 copies the latest existing library (starting with macros-v37.json) to macros-v43.json and saves schema version 2. V42 and older files stay unchanged. Rolling back opens the older library; V43 changes remain in its separate file. New captures are stored in snips-v43. Normal shutdown removes only unreferenced V43-generated PNGs at least 24 hours old, after successful save and verification of current and backup macro files. Older screenshots are not deleted. Thumbnails load only for visible rows, with a 128-entry LRU cache. Windows runtime, PowerShell parsing, and C# compilation could not be tested in this Linux environment. V42 previously passed Linux parsing/compilation checks. V43 changes have not been compiled or run on Windows. Treat it as a preview.

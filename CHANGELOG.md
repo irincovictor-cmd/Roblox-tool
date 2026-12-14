@@ -1,3 +1,10 @@
+## V43 Preview
+- Load action-list thumbnails on demand; cap the cache at 128 entries and dispose evicted bitmaps.
+- Use an independent macro library (schema 2) and screenshot directory; retain older files for rollback.
+- At normal shutdown, clean only unreferenced V43-generated screenshots older than 24 hours, protecting current and backup references. Cleanup skips unreadable or unsupported macro data.
+- Abort in-app version changes if macro saving fails.
+- No changes to click movement, timing, focus behavior, image matching, or replay logic. Windows runtime untested.
+
 ## V42 Preview
 - A recording is saved as one action that keeps press lengths, pauses and keys held together. Edit renames it, sets repeat and wait, or splits it into separate actions.
 - Export/import covers recordings. Older versions cannot read a recording action.
