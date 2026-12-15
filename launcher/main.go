@@ -96,15 +96,19 @@ func run() error {
 		return e
 	}
 	const script = `$ErrorActionPreference='Stop'; try { $l=Get-Content -LiteralPath $env:RCP -Encoding UTF8; $i=[Array]::IndexOf($l,':PS'); $j=[Array]::IndexOf($l,':POWERSHELL'); if($i -lt 0 -or $j -le $i){throw 'Embedded dashboard is invalid.'}; & ([scriptblock]::Create(($l[($i+1)..($j-1)] -join [Environment]::NewLine))) } catch { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Roblox Tool startup error'); exit 1 }`
+	startupLog := filepath.Join(base, "startup.log")
+	_ = os.WriteFile(startupLog, []byte("Launcher starting dashboard\r\n"), 0600)
 	ready := os.Getenv("RT_UPDATE_READY")
 	if !after {
 		ready = ""
 	}
 	for {
-		c, e := common.PS(script, "RCP="+bat, "ROBLOX_MULTI_BAT="+bat, "ROBLOX_LAUNCHER_MODE=", "RT_UPDATE_READY="+ready, "RT_UPDATE_SETTINGS="+dirSettings)
+		c, e := common.PS(script, "RCP="+bat, "ROBLOX_MULTI_BAT="+bat, "ROBLOX_LAUNCHER_MODE=", "RT_UPDATE_READY="+ready, "RT_UPDATE_SETTINGS="+dirSettings, "RT_STARTUP_LOG="+startupLog)
 		if e != nil {
 			return e
 		}
+		// CREATE_NO_WINDOW suppresses the console; SW_HIDE can hide the first GUI window.
+		c.SysProcAttr.HideWindow = false
 		c.Dir = dir
 		e = c.Run()
 		ready = ""

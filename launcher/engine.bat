@@ -16,6 +16,10 @@ if not "%RESULT%"=="0" pause
 exit /b %RESULT%
 :PS
 try {
+function StartupMark([string]$phase) {
+    if($env:RT_STARTUP_LOG){try{[IO.File]::AppendAllText($env:RT_STARTUP_LOG,([DateTime]::Now.ToString("HH:mm:ss")+" "+$phase+[Environment]::NewLine))}catch{}}
+}
+StartupMark "Compiling dashboard controls"
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing,Microsoft.VisualBasic
 Add-Type -ErrorAction Stop -ErrorVariable +startupCompileErrors -ReferencedAssemblies System.Drawing,System.Windows.Forms -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices; using System.Text; using SWF=System.Windows.Forms;
@@ -534,6 +538,7 @@ public sealed class InputRecorder : IDisposable {
  public void Dispose(){timer.Dispose();}
 }
 '@
+StartupMark "Controls compiled; acquiring dashboard mutex"
 [void][W]::SetProcessDPIAware()
 [Windows.Forms.Application]::EnableVisualStyles()
 $created=$false;$panelMutex=New-Object Threading.Mutex($true,'Local\RobloxControlPanelV22',[ref]$created)
@@ -595,6 +600,7 @@ function Arrange { $a=@(Players); $n=$a.Count; if(!$n){ return }
     $l=$e.L-$w1.L; $t=$e.T-$w1.T; $rr=$w1.Rt-$e.Rt; $b=$w1.B-$e.B
     [void][W]::MoveWindow($h,($z[0]-$l),($z[1]-$t),($z[2]+$l+$rr),($z[3]+$t+$b),$true) } }
 
+StartupMark "Building dashboard window"
 $f=New-Object Windows.Forms.Form
 $f.Text='Roblox Tool'; $f.ClientSize='708,672'; $f.BackColor='#1e1f26'; $f.ForeColor='White'
 $f.Font=New-Object Drawing.Font('Segoe UI',10); $f.FormBorderStyle='FixedSingle'; $f.MaximizeBox=$false; $f.TopMost=$true
@@ -1810,9 +1816,17 @@ $t.Add_Tick({try{
     }
     RunTick
 }catch{if($script:on){Stop1 ('Macro error: '+$_.Exception.Message)}else{SetMacroStatus ('Panel error: '+$_.Exception.Message)}}})
+StartupMark "Loading saved servers"
 LoadServers
 $f.Add_Shown({$f.TopMost=$pin.Checked});$f.Add_FormClosing({$t.Stop();try{ReleaseHeld}finally{$script:on=$false};if($script:controlBar){$script:controlBar.Dispose();$script:controlBar=$null;$script:barStatus=$null};ClearClickMarkers;SaveMacros;SavePin})
-LoadAcc;$script:accountStamp=AccountStamp;LoadGames;Refresh1;HelpBuild;LoadMacroLibrary;RefreshShutdown;$t.Start()
+StartupMark "Loading account and game libraries"
+LoadAcc;$script:accountStamp=AccountStamp;LoadGames
+StartupMark "Detecting existing windows and building help"
+Refresh1;HelpBuild
+StartupMark "Loading macro library"
+LoadMacroLibrary
+StartupMark "Checking scheduled shutdown"
+RefreshShutdown;$t.Start()
 $accountTimer=New-Object Windows.Forms.Timer;$accountTimer.Interval=1500;$accountTimer.Add_Tick({if(!$script:on -and !$script:editorOpen){RefreshAccountChanges}});$accountTimer.Start()
 $f.Add_FormClosed({$accountTimer.Stop();$accountTimer.Dispose()})
 
@@ -1837,12 +1851,15 @@ function RequestExeUpdate([int]$mode){
 }
 $f.Add_Shown({if($env:RT_UPDATE_READY){try{[IO.File]::WriteAllText($env:RT_UPDATE_READY,'ready')}catch{}}})
 
+StartupMark "Styling dashboard"
 [Ui]::Window($f)
+$f.Add_Shown({StartupMark "Dashboard Shown event"})
+StartupMark "Entering dashboard message loop"
 try{[Windows.Forms.Application]::Run($f)}finally{$t.Stop();ReleaseHeld;$t.Dispose();[MacroRow]::ClearCache();RemoveUnusedSnips}
 if($script:exeUpdateMode){if($script:macroSaveOk){exit $script:exeUpdateMode};[void][Windows.Forms.MessageBox]::Show('Macro save failed. Update cancelled.','Roblox Tool')}
 
 
-} catch { $startupMessage=$_.Exception.Message; if($startupCompileErrors){$startupMessage += [Environment]::NewLine + (($startupCompileErrors | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)}; [void][Windows.Forms.MessageBox]::Show($startupMessage,'Control Panel error') }
+} catch { StartupMark ("Dashboard startup exception: "+$_.Exception.GetType().Name); $startupMessage=$_.Exception.Message; if($startupCompileErrors){$startupMessage += [Environment]::NewLine + (($startupCompileErrors | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)}; [void][Windows.Forms.MessageBox]::Show($startupMessage,'Control Panel error') }
 :POWERSHELL
 $ErrorActionPreference = 'Stop'
 try {
