@@ -1,15 +1,17 @@
-# Roblox Tool — V44.1 updater preview
+# Roblox Tool — release gate and development agenda
 
-V44.1 adds a Git-free updater for the installed and portable executables. The existing source repository is public and also hosts signed releases. V43 legacy BAT is unchanged; V44.1 embeds `launcher/engine.bat`. User data remains in the existing V43 schema. V45 remote development remains planned.
+Updated December 15, 2026 (PHT).
 
-## Distribution gate
+## Current baseline
+- V43 BAT remains available. V44.1 embeds the V43-based engine and retains the macro schema.
+- Public source and release repository: irincovictor-cmd/Roblox-tool.
+- Signing workflow run 49528944564 succeeded; the v44.1.0 draft contains all four expected assets. **Do not publish this old draft:** its executable predates the startup fix.
+- Startup fix commit e23875e7465126fc8a04b5984ec7f58da2a7ba01: retain CREATE_NO_WINDOW but disable HideWindow for dashboard child; add startup-stage log. Windows CI run 49533499691 passed. Owner reported the locally compiled unsigned-for-updates test dashboard appeared. Full regression testing remains open.
 
-The public release repository is `irincovictor-cmd/Roblox-tool`. No second repository or personal access token is required. The owner reports that the publisher public key and protected release environment secret are configured; a successful manual signing workflow must confirm they match. No release is published by this source change. Default builds omit the public key and disable online downloads; a release build embeds the configured Ed25519 public key. A protected manual release workflow prepares drafts only. See `docs/V44_1_UPDATE_SYSTEM.md`.
+## Ordered agenda
+1. Current priority: complete startup regression and real signed automatic-update testing. See [release acceptance checklist](docs/UPDATE_ACCEPTANCE_CHECKLIST.md). Proposed fresh bootstrap v44.1.1, then v44.2.0 test update; no version bump or release creation performed by this documentation change.
+2. Next feature: [Account & Instance Manager overhaul](docs/ACCOUNT_INSTANCE_MANAGER_PLAN.md). Investigate native sign-in or embedded official sign-in; maintain session isolation and avoid collecting passwords. Incremental launches must preserve existing games where supported. No implementation yet.
+3. Then V45 opt-in authenticated phone/remote control: [remote plan](docs/V45_REMOTE_CONTROL_PLAN.md). Keep authentication local and never expose browser cookies or credentials remotely.
 
-## Verification gate
-
-Previous V44 and original V44.1 Windows CI passed; the same-repository update requires a fresh CI run and live Windows install, signed-update, rollback, offline and macro persistence tests. Do not distribute unfinished development builds as releases. The executables have no Windows Authenticode signature; signed manifests authenticate the update files, not Windows publisher identity.
-
-## Next phase
-
-Complete the updater release bootstrap and live tests, then implement opt-in authenticated V45 remote activation according to `docs/V45_REMOTE_CONTROL_PLAN.md`. Preserve existing smooth mouse movement, timing and image matching behavior.
+## Preservation and security
+Keep smooth cursor motion, millisecond timing, image matching, macro schema and ordinary local input behavior unchanged. Do not require closing Roblox games to open or update the tool. Never commit signing keys, browser profiles, passwords, session tokens, private server invitations or personal account data. Signed update manifests are not Windows Authenticode. Do not distribute before the live Windows acceptance gate passes.

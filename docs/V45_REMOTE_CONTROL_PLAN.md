@@ -2,9 +2,11 @@
 
 **Status:** Proposed / approved direction; implementation not started  
 **Document date:** December 15, 2026 (PHT)  
-**Repository:** [irincovictor-cmd/Roblox-tool](https://github.com/irincovictor-cmd/Roblox-tool) (private)  
+**Repository:** [irincovictor-cmd/Roblox-tool](https://github.com/irincovictor-cmd/Roblox-tool) (public)  
 **Prior verified repository baseline:** V42 Preview, commit `702ce25f2035ec090551a3ce7ad7067a0abd3e8c` (preserved in history)  
 **Source baseline for development:** V44 Preview (includes V43 improvements); Windows runtime validation pending.
+
+**Agenda update (December 15, 2026):** Complete the [signed update acceptance gate](UPDATE_ACCEPTANCE_CHECKLIST.md), then the [Account & Instance Manager overhaul](ACCOUNT_INSTANCE_MANAGER_PLAN.md) before implementing remote control. This takes precedence over the original sequence below. See PROJECT_STATUS.md for live verification status; older baseline statements in this plan are historical.
 
 ## 1. Purpose and scope
 
