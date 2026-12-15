@@ -12,7 +12,7 @@
 
 ## AI handoff and project documentation
 
-If another AI assistant or developer is taking over, start with [AI_HANDOFF.md](AI_HANDOFF.md). It explains the source-of-truth files, architecture, current implementation, data locations, compatibility requirements and development environment. Then review [known issues](docs/KNOWN_ISSUES.md), the [roadmap](docs/ROADMAP.md), and the [development workflow](docs/DEVELOPMENT_WORKFLOW.md). The updater, Account & Instance Manager and V45 remote-control plans remain separately documented.
+If another AI assistant or developer is taking over, start with [AI_HANDOFF.md](AI_HANDOFF.md). It explains the source-of-truth files, architecture, current implementation, data locations, compatibility requirements and development environment. Then review the [project history](docs/PROJECT_HISTORY.md), [known issues](docs/KNOWN_ISSUES.md), the [roadmap](docs/ROADMAP.md), and the [development workflow](docs/DEVELOPMENT_WORKFLOW.md). The updater, Account & Instance Manager and V45 remote-control plans remain separately documented.
 
 ## Build from the GitHub source
 

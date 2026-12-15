@@ -170,7 +170,7 @@ For a full build from PowerShell, run .\Build.ps1 in the repository root. It bui
 4. Keep normal operations UAC-free; retain manual Windows approval only when genuinely required.
 5. Implement V45 phone remote control only after the updater and Instance Manager are stable. Existing plan is docs/V45_REMOTE_CONTROL_PLAN.md.
 
-See docs/ROADMAP.md and docs/KNOWN_ISSUES.md for details.
+See docs/PROJECT_HISTORY.md for version evolution, docs/ROADMAP.md for priorities, and docs/KNOWN_ISSUES.md for the verification register.
 
 ## 9. Current test philosophy
 
