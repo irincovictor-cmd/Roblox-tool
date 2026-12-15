@@ -10,6 +10,10 @@
 - **Uninstall:** Windows Settings > Apps > Roblox Tool V44.1 Preview. The uninstall removes the installed program and its own shortcuts, not `%LOCALAPPDATA%\RobloxDualLauncher` or the shared executable runtime cache. Older shortcuts and versions are not removed automatically.
 - **Security notice:** the executables are unsigned. SmartScreen or organizational policy may warn or block them. Do not disable Windows security controls. Verify SHA-256 hashes against the supplied manifest and use only trusted copies; hashes are not a digital signature.
 
+## AI handoff and project documentation
+
+If another AI assistant or developer is taking over, start with [AI_HANDOFF.md](AI_HANDOFF.md). It explains the source-of-truth files, architecture, current implementation, data locations, compatibility requirements and development environment. Then review [known issues](docs/KNOWN_ISSUES.md), the [roadmap](docs/ROADMAP.md), and the [development workflow](docs/DEVELOPMENT_WORKFLOW.md). The updater, Account & Instance Manager and V45 remote-control plans remain separately documented.
+
 ## Build from the GitHub source
 
 Install Go 1.23 or a compatible newer Go toolchain on Windows. In the repository root, run the following in PowerShell:
