@@ -2,7 +2,7 @@
 - Add Git-free, signed GitHub Releases updater: startup modal, manual check, skip/remind, auto-check opt-out.
 - Stage and verify release SHA-256, signed size and Ed25519 manifest, atomically replace only the current executable, preserve previous executable and restart.
 - Automatic rollback on confirmed early exit before the dashboard is shown; manual restore and recovery documented. No new macro format or behavior change.
-- Add release-signing utility and controlled draft-release workflow. Public distribution repository and publisher key must be provisioned before live updates are enabled; no signing key or access token is bundled.
+- Add release-signing utility and controlled draft-release workflow. Use the existing public Roblox-tool repository for signed releases; the protected draft workflow uses its built-in GitHub token. A configured publisher key and a published signed release are required before live updates are enabled; no private key or access token is bundled.
 - Windows live updating and rollback still require verification.
 
 ## V44 Preview

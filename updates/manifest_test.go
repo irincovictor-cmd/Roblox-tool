@@ -54,9 +54,11 @@ func TestSignedManifest(t *testing.T) {
 	if _, e = Verify(raw, other); e == nil {
 		t.Fatal("accepted wrong key")
 	}
-	m.Repository = "someone/else"
-	if _, e = Sign(m, key); e == nil {
-		t.Fatal("accepted wrong origin")
+	for _, wrong := range []string{"someone/else", "irincovictor-cmd/Roblox-tool-releases"} {
+		m.Repository = wrong
+		if _, e = Sign(m, key); e == nil {
+			t.Fatal("accepted wrong origin:", wrong)
+		}
 	}
 }
 func TestRedirectPolicy(t *testing.T) {

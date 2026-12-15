@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const Repository = "irincovictor-cmd/Roblox-tool-releases"
+const Repository = "irincovictor-cmd/Roblox-tool"
 const Asset = "RobloxTool.exe"
 const MaxAsset = 64 << 20
 const MaxManifest = 128 << 10
