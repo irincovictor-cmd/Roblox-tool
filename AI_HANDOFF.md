@@ -5,7 +5,7 @@
 **Repository:** https://github.com/irincovictor-cmd/Roblox-tool  
 **Default branch:** main  
 **Source code reviewed at:** b781290751228e519d185fef69427fb4a68b4393 (subsequent commits add documentation only).  
-**Handoff documentation commits:** fcb8d6fd2e47eb476d9bb4c2474570b000fcc125 and 723bef627913c22afce949e1101ff28fc4f5243c
+**Handoff documentation commits:** fcb8d6fd2e47eb476d9bb4c2474570b000fcc125, 723bef627913c22afce949e1101ff28fc4f5243c, and f5b11ef711c57709a765fdcdd7514d07f9498f24
 
 ## 1. Instructions for the next AI
 
@@ -118,7 +118,7 @@ Current release facts:
 - An old v44.1.0 draft exists with RobloxTool.exe, RobloxTool-V44.1-Preview-Setup.exe, update.json and SHA256SUMS.txt. **Do not publish it:** its executable predates the startup fix.
 - Signing workflow run 49528944564 succeeded for that old draft.
 - Startup fix Windows CI run 49533499691 succeeded.
-- The AI handoff package was committed in fcb8d6fd2e47eb476d9bb4c2474570b000fcc125; project history and cross-links were added in 723bef627913c22afce949e1101ff28fc4f5243. CI run 49553202615 passed for the first handoff commit; the history-only commit's CI run was still in progress at the time of this update.
+- The AI handoff package was committed in fcb8d6fd2e47eb476d9bb4c2474570b000fcc125; project history and cross-links were added in 723bef627913c22afce949e1101ff28fc4f5243. CI run 49553202615 passed for the initial handoff commit. Documentation-only follow-up runs were triggered; check the repository Actions page for their latest result.
 - Proposed next sequence: corrected signed bootstrap v44.1.1, then a real v44.2.0 in-app update/rollback test. These are proposals only; no version bump or new release has been made.
 - The owner previously configured RT_UPDATE_PUBLIC_KEY as a GitHub Actions variable and RT_SIGNING_KEY as a secret in the protected release environment. Verify configuration before use. Never ask the owner to paste or upload the private key. Do not regenerate or rotate it casually.
 
