@@ -10,6 +10,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      RT_UPDATE_PUBLIC_KEY: ${{ vars.RT_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -22,7 +24,7 @@ jobs:
       - name: Build portable and setup executables
         shell: powershell
         run: ./Build.ps1
-      - name: Go tests (compile-only if no tests exist)
+      - name: Go tests
         shell: powershell
         run: go test ./...
       - name: Generate artifact checksums
@@ -33,7 +35,7 @@ jobs:
           } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: RobloxTool-V44-unsigned-preview
+          name: RobloxTool-V44.1-unsigned-preview
           path: |
             dist/*.exe
             dist/SHA256SUMS.txt

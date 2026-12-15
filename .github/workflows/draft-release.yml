@@ -1,0 +1,62 @@
+name: Prepare signed public release draft
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact numeric version in launcher/update.go (e.g. v44.1.0)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: public-release-draft
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment: release
+    env:
+      RT_UPDATE_PUBLIC_KEY: ${{ vars.RT_UPDATE_PUBLIC_KEY }}
+      RT_RELEASE_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.2'
+          cache: false
+      - name: Verify release configuration and version
+        shell: powershell
+        run: |
+          if ($env:RT_UPDATE_PUBLIC_KEY -cnotmatch '^[0-9a-f]{64}$') { throw 'Configure the publisher public key first.' }
+          if ($env:RT_RELEASE_VERSION -cnotmatch '^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$') { throw 'Invalid version.' }
+          if ((Get-Content launcher/update.go -Raw) -cnotmatch ('(?m)^const currentVersion = "'+[regex]::Escape($env:RT_RELEASE_VERSION)+'"\s*$')) { throw 'Version mismatch.' }
+      - name: Build and test
+        shell: powershell
+        run: |
+          ./tests/Check-Engine.ps1
+          ./Build.ps1
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+      - name: Sign manifest and prepare release assets
+        shell: powershell
+        env:
+          RT_SIGNING_KEY: ${{ secrets.RT_SIGNING_KEY }}
+        run: |
+          $notes = ((Get-Content CHANGELOG.md -Raw) -split '(?m)^## ', 3)[1]
+          [IO.File]::WriteAllText((Join-Path (Resolve-Path dist) 'release-notes.txt'),$notes,(New-Object Text.UTF8Encoding($false)))
+          go run ./cmd/release-manifest sign $env:RT_RELEASE_VERSION dist/RobloxTool.exe dist/release-notes.txt dist/update.json
+          if ($LASTEXITCODE -ne 0) { throw 'Manifest signing failed.' }
+          Get-ChildItem dist/*.exe | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - name: Create draft in binary-only repository (no automatic publication)
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN }}
+        run: |
+          if (!$env:GH_TOKEN) { throw 'Configure a narrowly scoped distribution-repo token.' }
+          $assets = @('dist/RobloxTool.exe','dist/update.json','dist/SHA256SUMS.txt') + @(Get-ChildItem dist/*Setup.exe | ForEach-Object {$_.FullName})
+          gh release create $env:RT_RELEASE_VERSION @assets --repo irincovictor-cmd/Roblox-tool-releases --draft --title "Roblox Tool $env:RT_RELEASE_VERSION" --notes-file dist/release-notes.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed. Existing drafts/releases are not overwritten.' }

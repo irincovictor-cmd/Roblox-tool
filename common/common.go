@@ -10,7 +10,7 @@ import (
 	"unsafe"
 )
 
-const Version = "V44 Preview"
+const Version = "V44.1 Preview"
 const Hidden = 0x08000000 // CREATE_NO_WINDOW, no changes to PowerShell policy
 var msg = syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxW")
 

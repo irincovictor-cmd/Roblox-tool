@@ -625,7 +625,7 @@ function PanelError([string]$message){$status.Text=$message;[void](PanelMessage 
 function Num($p,$x,$y,$min,$max,$val,$dec=0) { $n=New-Object CompactNumber;$n.SetBounds($x,$y,90,28);$p.Controls.Add($n); $n.DecimalPlaces=$dec; $n.Minimum=$min; $n.Maximum=$max; $n.Value=$val; $n }
 $side=Add Panel $f '' 0 0 148 672;$side.BackColor=[Ui]::Surface
 $brand=Add Label $side 'Roblox Tool' 14 14 130 26;$brand.Font=New-Object Drawing.Font('Segoe UI Semibold',12)
-$ver=Add Label $side 'V44 Preview' 15 40 120 20;$ver.ForeColor=[Ui]::Muted
+$ver=Add Label $side 'V44.1 Preview' 15 40 120 20;$ver.ForeColor=[Ui]::Muted
 $pageTitle=Add Label $f 'Play' 164 10 520 32;$pageTitle.Font=New-Object Drawing.Font('Segoe UI Semibold',15)
 $pageHost=Add Panel $f '' 156 48 544 570
 $tabs=Add TabControl $pageHost '' -4 -5 552 580;$tabs.Font=New-Object Drawing.Font('Segoe UI',9)
@@ -1286,7 +1286,7 @@ Type in the search box above to jump to anything. Highlighted words are things y
 - Old standalone Auto Clicker points import into a saved macro once. Old relative points may need repositioning. The original files remain unchanged.
 
 ## Updates
-- The Updates tab checks the private GitHub main branch. Stop input and close the launcher console before installing or rolling back. Personal data is stored separately.
+- Executable updates check signed public releases without Git. Stop input and close the launcher console before checking or restoring. Personal data is stored separately.
 
 ## Shutdown
 - Pick a time and click **Schedule shutdown**. **Cancel shutdown** undoes it. It still works if you close the panel.
@@ -1816,113 +1816,30 @@ LoadAcc;$script:accountStamp=AccountStamp;LoadGames;Refresh1;HelpBuild;LoadMacro
 $accountTimer=New-Object Windows.Forms.Timer;$accountTimer.Interval=1500;$accountTimer.Add_Tick({if(!$script:on -and !$script:editorOpen){RefreshAccountChanges}});$accountTimer.Start()
 $f.Add_FormClosed({$accountTimer.Stop();$accountTimer.Dispose()})
 
-# ---- V26 Git updater: only the known origin, clean main, fast-forward updates.
-$script:repo=Split-Path -Parent $env:RCP
-$script:gitPath=$null; $script:updateJob=$null; $script:restartTool=$false
-$script:updateStarted=[datetime]::MinValue; $script:remoteCommit=$null
-$script:backupRef='refs/roblox-tool/previous'
-$script:updateOrigin='https://github.com/irincovictor-cmd/Roblox-tool.git'
-$upVersion=Add Label $pu 'Installed version: V44 Preview' 12 15 510 32
-$upState=Add Label $pu 'Checking repository configuration...' 12 53 510 100
-$upCheck=Btn $pu 'Check for updates' 12 160 245 {CheckToolUpdate}
-$upInstall=Btn $pu 'Update and restart' 270 160 245 {ApplyToolUpdate $false}
-$upRollback=Btn $pu 'Restore previous version' 12 205 503 {ApplyToolUpdate $true}
-$upInstall.Enabled=$false;$upRollback.Enabled=$false
-$upInfo=Add Label $pu 'Updates use your existing GitHub sign-in. No tokens are stored by this tool. Only clean, fast-forward updates on main are accepted. Your account and macro data remains in LocalAppData. Close the launcher console and stop all automated input before updating.' 12 260 510 150
-function GitTool([string[]]$arguments){
-    $result=@(& $script:gitPath -C $script:repo @arguments 2>&1)
-    $code=$LASTEXITCODE
-    if($code -ne 0){throw ('Git failed ('+$code+'): '+(($result|ForEach-Object {$_.ToString()}) -join ' '))}
-    return (($result|ForEach-Object {$_.ToString()}) -join "`n").Trim()
-}
-function CheckToolRepo {
-    $g=Get-Command git.exe -CommandType Application -ErrorAction Stop|Select-Object -First 1
-    $script:gitPath=$g.Source
-    $root=GitTool @('rev-parse','--show-toplevel')
-    if([IO.Path]::GetFullPath($root).TrimEnd('\') -ine [IO.Path]::GetFullPath($script:repo).TrimEnd('\')){throw 'Run the tool from the root of your Git clone.'}
-    $origin=GitTool @('remote','get-url','origin')
-    if($origin -ine $script:updateOrigin -and $origin -ine $script:updateOrigin.Substring(0,$script:updateOrigin.Length-4)){throw 'Unexpected Git origin. Update refused.'}
-    if((GitTool @('branch','--show-current')) -cne 'main'){throw 'Updates require the main branch.'}
-    if(GitTool @('status','--porcelain')){throw 'Local changes detected. Commit or move them before updating.'}
-    foreach($state in @('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply')){
-        $path=GitTool @('rev-parse','--git-path',$state)
-        if(![IO.Path]::IsPathRooted($path)){$path=Join-Path $script:repo $path}
-        if(Test-Path -LiteralPath $path){throw 'Finish the current Git operation first.'}
-    }
-}
-function UpdateButtons {
-    $upCheck.Enabled=($null -eq $script:updateJob)
-    $upInstall.Enabled=($null -eq $script:updateJob -and $null -ne $script:remoteCommit)
-    $upRollback.Enabled=$false
-    if($script:gitPath -and $null -eq $script:updateJob){try{$b=GitTool @('rev-parse','--verify',$script:backupRef);$upRollback.Enabled=($b -match '^[0-9a-f]{40}$' -and $b -ne (GitTool @('rev-parse','HEAD')))}catch{}}
-}
-function CheckToolUpdate {
-    if(!(Test-Path -LiteralPath (Join-Path $script:repo '.git'))){$upState.Text='Executable edition. To update, close the tool and run the newer Setup or portable EXE.';$upCheck.Enabled=$false;return}
-    if($script:updateJob){return}
-    $script:remoteCommit=$null
+# ---- Executable updates: launcher owns network checks and file replacement.
+$script:exeUpdateMode=0
+$upVersion=Add Label $pu 'Installed version: V44.1 Preview' 12 15 510 32
+$upState=Add Label $pu 'Check signed public releases without Git. The dashboard will close briefly, then reopen.' 12 53 510 70
+$upAuto=Add CheckBox $pu 'Automatically check on startup' 12 120 500 30
+$upAuto.Checked=!(Test-Path -LiteralPath (Join-Path $env:RT_UPDATE_SETTINGS 'auto-disabled'))
+$upAuto.Add_CheckedChanged({try{$path=Join-Path $env:RT_UPDATE_SETTINGS 'auto-disabled';if($upAuto.Checked){if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path -Force -ErrorAction Stop}}else{[IO.File]::WriteAllText($path,'disabled')}}catch{$upState.Text=$_.Exception.Message}})
+$upCheck=Btn $pu 'Check for updates' 12 160 503 {RequestExeUpdate 44}
+$upRollback=Btn $pu 'Restore previous version' 12 205 503 {RequestExeUpdate 45}
+$upInfo=Add Label $pu 'A signed update is required. Close the launcher console and stop all automated input before changing versions. Your account and macro data remain in LocalAppData.' 12 260 510 150
+function RequestExeUpdate([int]$mode){
     try{
-        CheckToolRepo
-        $upState.Text='Checking GitHub for updates...';$script:updateStarted=Get-Date
-        $script:updateJob=Start-Job -ArgumentList $script:gitPath,$script:repo -ScriptBlock {
-            param($git,$repo)
-            $env:GIT_TERMINAL_PROMPT='0';$env:GCM_INTERACTIVE='never'
-            $msg=@(& $git -C $repo fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' 2>&1)
-            [pscustomobject]@{Code=$LASTEXITCODE;Message=(($msg|ForEach-Object {$_.ToString()}) -join ' ')}
-        }
-    }catch{$upState.Text=$_.Exception.Message}
-    UpdateButtons
-}
-function PollToolUpdate {
-    if(!$script:updateJob){return}
-    $job=$script:updateJob
-    if($job.State -in @('NotStarted','Running') -and ((Get-Date)-$script:updateStarted).TotalSeconds -lt 45){return}
-    try{
-        if($job.State -ne 'Completed'){throw 'Update check failed or timed out. You can retry after checking your GitHub sign-in.'}
-        $result=Receive-Job -Job $job -ErrorAction Stop|Select-Object -Last 1
-        if(!$result -or $result.Code -ne 0){throw ('Could not fetch updates. '+$result.Message)}
-        CheckToolRepo
-        $local=GitTool @('rev-parse','HEAD');$remote=GitTool @('rev-parse','refs/remotes/origin/main')
-        if($local -eq $remote){$upState.Text='Already up to date. Commit: '+$local.Substring(0,7)}
-        else{
-            [void](GitTool @('merge-base','--is-ancestor',$local,$remote))
-            [void](GitTool @('cat-file','-e',($remote+':Roblox Tool.bat')))
-            $script:remoteCommit=$remote
-            $upState.Text='Update available: '+$local.Substring(0,7)+' -> '+$remote.Substring(0,7)+'. Click Update and restart to install.'
-        }
-    }catch{$upState.Text=$_.Exception.Message;$script:remoteCommit=$null}
-    finally{Remove-Job -Job $job -Force -ErrorAction SilentlyContinue;$script:updateJob=$null;UpdateButtons}
-}
-function ApplyToolUpdate([bool]$rollback){
-    try{
-        if($script:updateJob -or $script:on -or $script:editorOpen){throw 'Stop automated input and close editors before updating.'}
+        if($script:on -or $script:paused -or $script:editorOpen -or $script:recorder){throw 'Stop automated input or recording and close editors before updating.'}
         if($script:launcherProcess -and !$script:launcherProcess.HasExited){throw 'Close the launcher console before updating.'}
         if(OldTimerRunning){throw 'Stop the legacy input timer before updating.'}
-        CheckToolRepo
-        $local=GitTool @('rev-parse','HEAD')
-        if($rollback){$target=GitTool @('rev-parse','--verify',$script:backupRef);[void](GitTool @('merge-base','--is-ancestor',$target,$local));$verb='Restore previous version'}
-        else{$target=$script:remoteCommit;if(!$target -or $target -ne (GitTool @('rev-parse','refs/remotes/origin/main'))){throw 'Check for updates again.'};[void](GitTool @('merge-base','--is-ancestor',$local,$target));$verb='Install update'}
-        if($target -notmatch '^[0-9a-f]{40}$' -or $target -eq $local){throw 'No different version selected.'}
-        [void](GitTool @('cat-file','-e',($target+':Roblox Tool.bat')))
-        $versionNote=if($rollback){' Older versions use their own saved macro library; V43 edits stay in macros-v43.json.'}else{''}
-        if([Windows.Forms.MessageBox]::Show($f,($verb+' and restart the control panel? Existing Roblox games will not be closed.'+$versionNote),'Confirm version change','YesNo','Question') -ne 'Yes'){return}
-        SaveMacros
-        if(!$script:macroSaveOk){throw 'Macro save failed. Version change cancelled.'}
-        SavePin
-        CheckToolRepo
-        if((GitTool @('rev-parse','HEAD')) -ne $local){throw 'Repository changed during confirmation. Check again.'}
-        if($rollback){[void](GitTool @('reset','--keep',$target))}
-        else{[void](GitTool @('update-ref',$script:backupRef,$local));[void](GitTool @('merge','--ff-only',$target))}
-        $script:restartTool=$true;$f.Close()
+        SaveMacros;if(!$script:macroSaveOk){throw 'Macro save failed. Update cancelled.'};SavePin
+        $script:exeUpdateMode=$mode;$f.Close()
     }catch{$upState.Text=$_.Exception.Message}
 }
-$updateTimer=New-Object Windows.Forms.Timer;$updateTimer.Interval=500
-$updateTimer.Add_Tick({PollToolUpdate});$updateTimer.Start()
-$f.Add_Shown({if(Test-Path -LiteralPath (Join-Path $script:repo '.git')){CheckToolUpdate}else{$upState.Text='Executable edition. To update, close the tool and run the newer Setup or portable EXE.';$upCheck.Enabled=$false;$upInstall.Enabled=$false;$upRollback.Enabled=$false}})
-$f.Add_FormClosed({$updateTimer.Stop();$updateTimer.Dispose();if($script:updateJob){Remove-Job -Job $script:updateJob -Force -ErrorAction SilentlyContinue;$script:updateJob=$null}})
+$f.Add_Shown({if($env:RT_UPDATE_READY){try{[IO.File]::WriteAllText($env:RT_UPDATE_READY,'ready')}catch{}}})
 
 [Ui]::Window($f)
 try{[Windows.Forms.Application]::Run($f)}finally{$t.Stop();ReleaseHeld;$t.Dispose();[MacroRow]::ClearCache();RemoveUnusedSnips}
-if($script:restartTool){Start-Process -FilePath $env:RCP}
+if($script:exeUpdateMode){if($script:macroSaveOk){exit $script:exeUpdateMode};[void][Windows.Forms.MessageBox]::Show('Macro save failed. Update cancelled.','Roblox Tool')}
 
 
 } catch { $startupMessage=$_.Exception.Message; if($startupCompileErrors){$startupMessage += [Environment]::NewLine + (($startupCompileErrors | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)}; [void][Windows.Forms.MessageBox]::Show($startupMessage,'Control Panel error') }

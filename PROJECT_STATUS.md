@@ -1,19 +1,15 @@
-# Roblox Tool — V44 Preview baseline
+# Roblox Tool — V44.1 updater preview
 
-V43 resource improvements are preserved in the root BAT and the V44 embedded engine. V44 is the executable source baseline for future work. V42 history is retained. The legacy Git-clone BAT is deliberately V43; V44 source is in `launcher/`, `common/`, and `setup/`. The installer and portable editions are updated by replacing the executable or running a newer setup, not using the Git updater.
+V44.1 adds a Git-free updater for the installed and portable executables. The private development repository stays private. V43 legacy BAT is unchanged; V44.1 embeds `launcher/engine.bat`. User data remains in the existing V43 schema. V45 remote development remains planned.
 
-## Verification
+## Distribution gate
 
-- V43/V44 archives passed ZIP integrity checks.
-- Windows amd64 portable launcher and installer rebuilt on Linux with Go 1.23.2. Both SHA-256 hashes exactly matched the original uploaded V44 binaries. Windows-target Go vet passed.
-- Windows PowerShell syntax checks and Windows build are defined in CI. A successful CI run is not equivalent to a live GUI test.
-- Windows setup, uninstall, shortcuts, actual macro replay, launcher operation, RAM and cleanup behavior still require manual testing. See `docs/WINDOWS_SMOKE_TEST.md`.
-- No personal data, third-party Handle binaries, generated executables or ZIPs are committed. Executables are unsigned; CI artifacts are not signed releases.
+The intended public binary repository is `irincovictor-cmd/Roblox-tool-releases`. It must be created and configured by the owner. No public release or release signing key is provided by this source change. Default builds omit the public key and disable online downloads; a release build embeds the configured Ed25519 public key. A protected manual release workflow prepares drafts only. See `docs/V44_1_UPDATE_SYSTEM.md`.
 
-## Decisions
+## Verification gate
 
-Retain smooth cursor movement, millisecond settings, image matching and window-switch behavior. V43 uses `macros-v43.json` and `snips-v43` with conservative cleanup. V44 shares that schema. Keep V42 history recoverable.
+Previous V44 Windows CI passed; V44.1 requires its own CI and live Windows install, signed-update, rollback, offline and macro persistence tests. Do not distribute unfinished development builds as releases. The executables have no Windows Authenticode signature; signed manifests authenticate the update files, not Windows publisher identity.
 
-## Next development gate
+## Next phase
 
-V45 remote activation is planned, not implemented. Complete Windows smoke tests first, then begin the opt-in, authenticated remote activation MVP described in `docs/V45_REMOTE_CONTROL_PLAN.md`. Do not expose a public command listener or add arbitrary command execution.
+Complete the updater release bootstrap and live tests, then implement opt-in authenticated V45 remote activation according to `docs/V45_REMOTE_CONTROL_PLAN.md`. Preserve existing smooth mouse movement, timing and image matching behavior.

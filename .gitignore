@@ -13,3 +13,7 @@ snips/
 snips-*/
 RobloxToolRuntime/
 /dist/
+*.key
+*.pem
+*.previous
+.robloxtool-update-*/
