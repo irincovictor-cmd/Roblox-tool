@@ -10,7 +10,7 @@
 ## 1. Instructions for the next AI
 
 1. Fetch the latest main branch before editing. Do not assume this document is newer than the source.
-2. Read this file, PROJECT_STATUS.md, docs/KNOWN_ISSUES.md, docs/ROADMAP.md, docs/DEVELOPMENT_WORKFLOW.md, README.md, and the detailed plans linked below.
+2. Read this file, PROJECT_STATUS.md, docs/KNOWN_ISSUES.md, docs/ROADMAP.md, docs/DEVELOPMENT_WORKFLOW.md, README.md, docs/ROALT_REFERENCE_RESEARCH.md, and the detailed plans linked below.
 3. Inspect the actual code before changing behavior. Documentation can be stale; source is authoritative for what currently runs.
 4. Keep changes small, testable, and documented. Preserve working behavior and existing user data.
 5. Do not add features the owner has not agreed to. The owner prefers simple solutions, fewer steps, and commands given one at a time.

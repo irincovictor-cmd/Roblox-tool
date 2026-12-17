@@ -2,6 +2,9 @@
 
 **Status:** user-requested direction; planned, not implemented. **Date:** December 15, 2026. Implement only after the signed update acceptance gate; before V45 remote control. Exact version to be assigned after updater testing.
 
+## External reference
+RoALT is a useful product and technical reference for account grouping, instance tracking, staged batch launches, monitoring, optional previews and recovery. See [docs/ROALT_REFERENCE_RESEARCH.md](ROALT_REFERENCE_RESEARCH.md) for inspected source files, adoption recommendations, licensing constraints and safety cautions. Do not copy its branding or assume its multi-instance mechanism is officially supported by Roblox.
+
 ## Goal
 One-click add/open another Roblox window, retain saved accounts locally until explicitly removed, and launch accounts individually without intentionally disconnecting games already running. Avoid making users open the full Edge interface repeatedly. A valid session should be reusable; login expiry, MFA, CAPTCHA and platform limitations still require normal user authentication.
 

@@ -75,7 +75,7 @@ Do not assume concurrent Roblox desktop clients are supported. Do not bypass pla
 
 Acceptance: independent sessions are proven; one launch does not silently close unrelated Roblox processes; accounts and macros survive upgrades; no credential material appears in logs or remote API.
 
-Detailed plan: docs/ACCOUNT_INSTANCE_MANAGER_PLAN.md.
+Detailed plan: docs/ACCOUNT_INSTANCE_MANAGER_PLAN.md. External product/technical reference: docs/ROALT_REFERENCE_RESEARCH.md. Treat its features as inspiration, not implemented requirements; validate any multi-instance technique separately.
 
 ## Priority 3 — Separate Auto Clicker and Macros UX
 
