@@ -1,7 +1,7 @@
 # Roblox Tool — AI Project Handoff
 
 **Read this before changing code.** This document is the project handoff for a new AI coding assistant. It summarizes the verified repository architecture, product requirements, development state, known problems, and agreed roadmap.  
-**Last reviewed:** 15 December 2026 (PHT)  
+**Last reviewed:** 17 December 2026 (PHT)  
 **Repository:** https://github.com/irincovictor-cmd/Roblox-tool  
 **Default branch:** main  
 **Source code reviewed at:** b781290751228e519d185fef69427fb4a68b4393 (subsequent commits add documentation only).  
@@ -178,3 +178,21 @@ See docs/PROJECT_HISTORY.md for version evolution, docs/ROADMAP.md for prioritie
 Static PowerShell parsing, Go tests, Go vet and Windows CI are necessary but not sufficient. Actual Windows tests must cover startup, installer, uninstall, account/session preservation, real Roblox windows, harmless macro playback, F6/F8, image capture/matching, update replacement, restart and rollback. Record OS build, exact executable hash, test steps, expected result, actual result and pass/fail.
 
 Never mark a feature complete solely because code compiles or a CI workflow passes.
+
+
+## 10. Incremental implementation handoff for Claude or another coding AI
+
+The owner intends to delegate implementation in small, reviewable stages. Do not attempt the entire roadmap in one large change.
+
+For each stage:
+1. Pull the latest main branch and inspect git status before editing. Never overwrite uncommitted owner changes.
+2. Read this handoff and the exact feature plan, known issues, relevant source files, tests and recent history.
+3. State the proposed scope, files likely to change, dependencies, risks and acceptance criteria before making edits.
+4. Implement only the smallest useful stage. Preserve current working features and existing data formats unless a migration is explicitly designed, backed up and approved.
+5. Add or update automated tests and static checks. Run the relevant build and tests; report what they do not cover.
+6. Update the relevant plan, known-issue register, project status and changelog. Distinguish planned, implemented, CI-tested and owner-verified behavior.
+7. Provide a concise summary, exact test results, remaining risks and a manual Windows acceptance checklist. Stop and wait for owner review before moving to the next major stage.
+
+Do not silently publish releases, change GitHub secrets/permissions, rotate signing keys, force-push, alter branch protection, or delete user data. Do not claim a feature is complete based on code generation alone.
+
+Recommended order remains: (1) startup and signed-updater acceptance; (2) account UI/authentication feasibility; (3) instance tracking; (4) individual window controls; (5) isolated multi-instance compatibility prototype; (6) batch launching; (7) layouts; (8) optional previews/monitoring; (9) opt-in recovery; (10) V45 remote control. See docs/ROADMAP.md and docs/ROALT_REFERENCE_RESEARCH.md for the detailed rationale.

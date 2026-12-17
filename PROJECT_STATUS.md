@@ -1,6 +1,6 @@
 # Roblox Tool — Current Project Status
 
-**Updated:** 15 December 2026 (PHT)  
+**Updated:** 17 December 2026 (PHT)  
 **Repository:** irincovictor-cmd/Roblox-tool  
 **Source code reviewed at:** b781290751228e519d185fef69427fb4a68b4393  
 **Handoff documentation commits:** fcb8d6fd2e47eb476d9bb4c2474570b000fcc125, 723bef627913c22afce949e1101ff28fc4f5243c, f5b11ef711c57709a765fdcdd7514d07f9498f24
@@ -12,7 +12,7 @@
 - Current version constant: v44.1.0.
 - A v44.1.0 draft exists but predates the startup fix. Do not publish it.
 - Startup fix commit e23875e7465126fc8a04b5984ec7f58da2a7ba01 passed Windows CI run 49533499691. The owner previously reported a temporary test EXE displayed the dashboard; full repeated startup regression remains open.
-- AI handoff docs were added in fcb8d6fd2e47eb476d9bb4c2474570b000fcc125; project history and cross-links were added in 723bef627913c22afce949e1101ff28fc4f5243. CI run 49553202615 passed for the initial handoff commit. Check the Actions page for the latest documentation-only workflow result.
+- AI handoff docs were added in fcb8d6fd2e47eb476d9bb4c2474570b000fcc125; project history and cross-links were added in 723bef627913c22afce949e1101ff28fc4f5243. CI run 49553202615 passed for the initial handoff commit. Latest documentation-only commit ccfb3e074fc000dcd2408acbafc15191a7fc1a5f passed Windows CI run 49967426034.
 - No Account & Instance Manager implementation yet. Existing account manager remains console-driven.
 - V45 remote control is planned, not implemented.
 
@@ -47,3 +47,8 @@
 
 ## Preservation and security
 Keep smooth cursor movement, millisecond timing, image matching/revalidation, recording/replay behavior and macro schema unchanged. Do not silently close Roblox games. Keep accounts, browser sessions, private-server data, macros and screenshots local. Do not collect raw passwords, export cookies, expose signing keys, bypass UAC or disable Windows security. The update manifest signature is not Authenticode. Do not distribute until live Windows acceptance passes.
+
+
+## Incremental implementation handoff
+
+The owner plans to delegate implementation to Claude in small stages. AI_HANDOFF.md and docs/DEVELOPMENT_WORKFLOW.md now specify the required workflow: inspect current main and local changes, propose a narrow scope and acceptance criteria, implement one stage, test, update docs, report limitations, and stop for owner review before the next major stage.

@@ -1,12 +1,12 @@
 # Roblox Tool — Development Workflow and Release Operations
 
-**Last reviewed:** 15 December 2026 (PHT)
+**Last reviewed:** 17 December 2026 (PHT)
 
 ## 1. Repository and current environment
 
 Repository: https://github.com/irincovictor-cmd/Roblox-tool  
 Branch: main  
-Reviewed HEAD: b781290751228e519d185fef69427fb4a68b4393
+Source-code baseline reviewed: b781290751228e519d185fef69427fb4a68b4393 (later commits through ccfb3e074fc000dcd2408acbafc15191a7fc1a5f are documentation-only).
 
 Owner's Windows test environment:
 - Windows 10 build 19045.6466.
@@ -66,7 +66,7 @@ Build.ps1 builds the portable launcher and installer in dist/, runs go vet, and 
 - Runs Build.ps1 and go test ./....
 - Produces SHA-256 checksums and uploads unsigned preview EXE artifacts.
 
-Latest verified run at handoff: 49535076045 (success, commit b781290). Startup fix run 49533499691 also succeeded. These runs do not constitute live Roblox/GUI acceptance.
+Latest verified Windows CI run at handoff: 49967426034 (success, documentation-only commit ccfb3e074fc000dcd2408acbafc15191a7fc1a5f). Startup fix run 49533499691 also succeeded. These runs do not constitute live Roblox/GUI acceptance.
 
 ## 5. Signed release workflow
 
@@ -131,3 +131,12 @@ When a bug is reported, record:
 - Whether the issue is reproduced, fixed in source, CI-tested, or live-tested.
 
 Do not mark a bug fixed merely because code was changed. Update docs/KNOWN_ISSUES.md after test evidence exists.
+
+
+## 10. Incremental AI-assisted implementation
+
+The owner plans to use Claude or another coding AI to implement the roadmap gradually. Work on one small, reviewable stage at a time; do not combine the updater, account manager, multi-instance engine, previews, monitoring and remote control into one change.
+
+Before each stage, inspect latest main, git status/diff, relevant source and tests, AI_HANDOFF.md, docs/ROADMAP.md, docs/KNOWN_ISSUES.md and the feature-specific plan. Propose scope and acceptance criteria first. Preserve macro timing, smooth pointer movement, image matching/revalidation, recording/replay, account sessions, private-server data and existing macros. Add tests, run build/static checks, update documentation, and report manual Windows checks still required. Stop for owner review between major stages.
+
+Do not publish releases, alter secrets, rotate signing keys, force-push, change repository security settings, silently close Roblox clients or delete user data without explicit owner approval. A CI pass is not proof of live Roblox compatibility.
